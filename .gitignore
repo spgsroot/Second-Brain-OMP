@@ -1,0 +1,17 @@
+node_modules/
+target/
+__pycache__/
+*.pyc
+*.tgz
+.env
+.env.*
+.omp/
+binding.json
+*.db
+*.db-*
+*.sqlite*
+*.evidence/
+*.manifest.json
+revocations.log
+export-*.json
+.DS_Store
