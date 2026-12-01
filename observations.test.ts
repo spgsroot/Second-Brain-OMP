@@ -10,6 +10,10 @@ test('CI receipt binds the actual job, status and terminal outcome',()=>{
   expect(bash(cmd,result('completed','failure'))?.terminal).toBe(true);
   for(const text of [result('completed','fiction'),result('queued','',42),'no data'])expect(bash(cmd,text)).toBeUndefined();
   expect(bash(cmd+'; echo pass',result('completed','success'))).toBeUndefined();
+  const timed=result('completed','success')+'\n\n[took 1.2s]\n[next call: set -e off]';
+  expect(bash(cmd,timed)?.terminal).toBe(true);
+  expect(bash(cmd,timed+'\nadditional diagnostic')).toBeUndefined();
+  expect(bash(cmd,timed+'\nAuthorization: Bearer '+'x'.repeat(32))).toBeUndefined();
 });
 test('test failures are evidence, not success; shell pipelines are not receipts',()=>{
   expect(bash('bun test parser.test.ts','1 pass, 1 fail',true)?.source).toBe('Tests failed: bun test parser.test.ts');

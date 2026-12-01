@@ -31,7 +31,10 @@ export function observe(event:ToolResult,cwd:string,session:string):Observation|
     }else{
       const run=cmd.match(/^gh run view (\d{1,20}) --json databaseId,status,conclusion$/);
       if(event.isError || !run)return;
-      let row;try{row=JSON.parse(body.split(/\n\[(?:took |next call:)/)[0].trim());}catch{return;}
+      // The requested numeric run ID can look like a phone. Screen the remaining text, including stderr.
+      if(sensitive(body.replace(/"databaseId"\s*:\s*\d+(?=\s*[,}])/g,'"databaseId":0')))return;
+      const json=body.trimEnd().replace(/(?:\r?\n+\[(?:took \d+(?:\.\d+)?(?:ms|s)|next call: set -e off)\])+$/u,'');
+      let row;try{row=JSON.parse(json);}catch{return;}
       if(typeof row!=='object'||!row || Array.isArray(row)||Object.keys(row).some(k=>!['databaseId','status','conclusion'].includes(k)))return;
       if(String(row.databaseId)!==run[1] || !['queued','in_progress','pending','requested','waiting','completed'].includes(row.status))return;
       terminal=row.status==='completed';
