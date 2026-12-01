@@ -1,12 +1,12 @@
 {
   "name": "omp-second-brain",
-  "version": "0.1.0-rc.7",
+  "version": "0.1.0-rc.8",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "description": "Project-scoped evidence search and recoverable task checkpoints for OMP",
   "files": [
-    "README.md", "README.en.md", "THIRD_PARTY_NOTICES", "launch", "binding.ts", "contracts.ts", "extension.ts", "journal.ts", "journal-cli.ts", "kb.ts",
+    "README.md", "README.en.md", "LICENSE", "THIRD_PARTY_NOTICES", "launch", "setup.ts", "privacy.ts", "observations.ts", "binding.ts", "contracts.ts", "extension.ts", "journal.ts", "journal-cli.ts", "kb.ts",
     "native/Cargo.toml", "native/Cargo.lock", "native/src/main.rs", "native/src/model.rs", "native/src/policy.rs", "native/src/rank.rs"
   ],
   "pi": {"extensions": ["./extension.ts"]}

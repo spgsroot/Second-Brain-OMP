@@ -257,6 +257,21 @@ describe('journal contract', () => {
     other.close();
   });
 
+  test('a legacy backup still restores; the upgraded journal preserves provenance through a second backup',()=>{
+    const root=tempRoot(),b=binding(join(root,'state')); const initial=openJournal(b);
+    const old=initial.put('r','s',put(0,'first'));initial.close();
+    const db=new Database(journalPath(b));db.run('ALTER TABLE revisions DROP COLUMN provenance');db.run('PRAGMA user_version=1');db.close();
+    const empty=join(root,'log');writeFileSync(empty,'',{mode:0o600});const archive=join(root,'old.db');runBackup(b,archive);
+    const target={...binding(join(root,'target')),conversationMemory:true};runRestore(target,{from:archive,out:restoreTarget(target),revocations:empty,head:logHead(empty)});
+    const migrated=openJournal(target);expect(migrated.read('r','k')).toEqual(old);
+    const provenance={basis:'agent-hypothesis' as const,source:'Tests failed: bun test queue.test.ts',receipt:sha('receipt')};
+    const claim=put(0,'second',{kind:'memory',key:'finding',summary:'Possible race in queue',outcome:'unknown',provenance,externalId:'48172'});
+    const saved=migrated.put('r','s',claim);expect(migrated.read('r','finding')?.provenance).toEqual(provenance);
+    expect(migrated.recall('48172')[0]?.key).toBe('finding');expect(migrated.recall('failed')[0]?.key).toBe('finding');
+    expect(code(()=>migrated.put('r','s',{...claim,provenance:{...provenance,receipt:sha('other')}}))).toBe('operation_conflict');migrated.close();
+    const copy=join(root,'new.db');runBackup(target,copy);const final=binding(join(root,'final'));runRestore(final,{from:copy,out:restoreTarget(final),revocations:empty,head:logHead(empty)});
+    const restored=openJournal(final);try{expect(restored.read('r','finding')).toEqual(saved);}finally{restored.close();}
+  });
   test('foreign schema and project mismatch are refused', () => {
     const state = tempRoot();
     const dir = join(state, 'second-brain', 'proj-a');

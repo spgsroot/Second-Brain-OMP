@@ -38,6 +38,10 @@ BASE_DIST = frozenset(
         "README.md",
         "README.en.md",
         "THIRD_PARTY_NOTICES",
+        "LICENSE",
+        "setup.ts",
+        "privacy.ts",
+        "observations.ts",
         "launch",
         "binding.ts",
         "contracts.ts",
@@ -53,13 +57,18 @@ BASE_DIST = frozenset(
         "native/src/rank.rs",
     }
 )
-OPTIONAL_DIST = ("LICENSE", "USAGE.md")
+OPTIONAL_DIST = ("USAGE.md",)
 
 # Everything Git is allowed to publish from this package. Tests, fixtures and
 # the checker itself stay in the repository but never in the npm payload.
 REQUIRED_SOURCE = BASE_DIST | frozenset(
     {
         "binding.test.ts",
+        "privacy.test.ts",
+        "observations.test.ts",
+        "setup.test.ts",
+        "tools/handoff-eval.ts",
+        ".github/workflows/test.yml",
         "journal.test.ts",
         "journal.race-worker.ts",
         "kb.test.ts",
@@ -74,7 +83,7 @@ REQUIRED_SOURCE = BASE_DIST | frozenset(
         "tools/check_release.py",
     }
 )
-OPTIONAL_SOURCE = frozenset({".gitignore", "LICENSE", "USAGE.md", "tools/test_check_release.py"})
+OPTIONAL_SOURCE = frozenset({".gitignore", "USAGE.md", "tools/test_check_release.py"})
 ALLOWED_SOURCE = REQUIRED_SOURCE | OPTIONAL_SOURCE
 # Retired rc.6 files: scan these exact historical blobs, never allow them in the current package.
 RETIRED_BLOBS = {"review.ts": b"757ba0be13ad453f0582adcfdd1e03bb6ec08834", "review.test.ts": b"2ed4d94a19d24b91c6b34fd418131a380b77127f"}

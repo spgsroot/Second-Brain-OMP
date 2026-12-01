@@ -26,7 +26,7 @@ export type ManifestLive = {
 export type Manifest = {
   format: 1;
   project: string;
-  schema: 1;
+  schema: 1 | 2;
   createdAt: string;
   file: { name: string; bytes: number; sha256: string };
   watermark: { seq: number; hash: string };
@@ -112,13 +112,15 @@ function count(db: Database, table: 'revisions' | 'operations' | 'events' | 'rev
 
 type Snapshot = {
   project: string;
+  schema: Manifest['schema'];
   live: Entry[];
   watermark: { seq: number; hash: string };
   counts: Manifest['counts'];
 };
 
 function inspectSnapshot(db: Database, expectedProject: string): Snapshot {
-  if (schemaVersion(db) !== JOURNAL_SCHEMA_VERSION) fail('storage_unavailable', 'backup schema version is not supported');
+  const schema = schemaVersion(db);
+  if (schema !== 1 && schema !== JOURNAL_SCHEMA_VERSION) fail('storage_unavailable', 'backup schema version is not supported');
   const project = readMeta(db, 'project');
   if (!project) fail('storage_unavailable', 'backup project is missing');
   if (project !== expectedProject) fail('binding_unavailable', 'backup project does not match binding');
@@ -129,6 +131,7 @@ function inspectSnapshot(db: Database, expectedProject: string): Snapshot {
   }
   const live = liveEntries(db);
   return {
+    schema,
     project,
     live,
     watermark: { seq, hash },
@@ -270,7 +273,7 @@ export function runBackup(binding: Binding, out: string, options: { revocations?
     const manifest: Manifest = {
       format: 1,
       project: info.project,
-      schema: JOURNAL_SCHEMA_VERSION,
+      schema: info.schema,
       createdAt: new Date().toISOString(),
       file: { name: basename(out), bytes: bytes.length, sha256: digest },
       watermark: info.watermark,
@@ -318,7 +321,7 @@ function parseManifest(raw: string): Manifest {
   try { parsed = JSON.parse(raw); } catch { return fail('validation_error', 'manifest is invalid'); }
   if (!parsed || typeof parsed !== 'object') fail('validation_error', 'manifest is invalid');
   const m = parsed as Record<string, unknown>;
-  if (m.format !== 1 || m.schema !== JOURNAL_SCHEMA_VERSION) fail('validation_error', 'manifest version is not supported');
+  if (m.format !== 1 || (m.schema !== 1 && m.schema !== JOURNAL_SCHEMA_VERSION)) fail('validation_error', 'manifest version is not supported');
   const project = requireText(m.project, 'manifest project');
   const createdAt = requireText(m.createdAt, 'manifest createdAt');
   const file = m.file && typeof m.file === 'object' ? m.file as Record<string, unknown> : fail('validation_error', 'manifest file is invalid');
@@ -370,7 +373,7 @@ function parseManifest(raw: string): Manifest {
     return { id: requireText(value.id, 'manifest evidence id'), revisions, path, bytes, sha256: digest };
   });
   return {
-    format: 1, project, schema: JOURNAL_SCHEMA_VERSION, createdAt,
+    format: 1, project, schema: m.schema, createdAt,
     file: { name: requireText(file.name, 'manifest file name'), bytes: fileBytes, sha256: fileSha },
     watermark: { seq, hash },
     counts: {
@@ -383,6 +386,7 @@ function parseManifest(raw: string): Manifest {
 }
 
 function assertManifestMatchesSnapshot(manifest: Manifest, snapshot: Snapshot) {
+  if (manifest.schema !== snapshot.schema) fail('storage_unavailable', 'manifest schema does not match backup');
   if (manifest.project !== snapshot.project) fail('binding_unavailable', 'manifest project does not match backup');
   if (manifest.watermark.seq !== snapshot.watermark.seq || manifest.watermark.hash !== snapshot.watermark.hash) {
     fail('storage_unavailable', 'manifest watermark does not match backup');
@@ -523,7 +527,7 @@ export function runRestore(binding: Binding, options: {
     restored = new Database(tmp);
     restored.run('PRAGMA busy_timeout = 5000');
     restored.run('PRAGMA journal_mode = DELETE');
-    if (schemaVersion(restored) !== JOURNAL_SCHEMA_VERSION) fail('storage_unavailable', 'backup schema version is not supported');
+    if (schemaVersion(restored) !== manifest.schema) fail('storage_unavailable', 'restored schema does not match backup');
     const applied = reconcileRevocations(restored, log, binding.project, 'restore');
     assertIntegrity(restored);
     assertRevocationsMatch(restored, log);

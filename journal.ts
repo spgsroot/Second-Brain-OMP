@@ -7,7 +7,7 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import type { Binding, Entry, Journal, Put, Ref } from './contracts';
 
-export const JOURNAL_SCHEMA_VERSION = 1;
+export const JOURNAL_SCHEMA_VERSION = 2;
 const BUSY_TIMEOUT_MS = 5000;
 const WRITE_ATTEMPTS = 4;
 const ID = /^[^\x00-\x1f\x7f]{1,256}$/;
@@ -124,6 +124,7 @@ function validatePut(input: Put): Put {
   if (!input || typeof input !== 'object') return fail('validation_error', 'entry is invalid');
   if (!['checkpoint','candidate','memory'].includes(input.kind)) return fail('validation_error', 'kind is invalid');
   if (input.outcome !== 'unknown' && input.outcome !== 'observed') return fail('validation_error', 'outcome is invalid');
+  if(input.provenance && (input.kind==='candidate' || !Array.isArray(input.refs) || input.refs.length || (input.provenance.basis==='agent-hypothesis' && input.outcome==='observed')))return fail('validation_error','incompatible evidence');
   return {
     kind: input.kind,
     key: id(input.key, 'key'),
@@ -132,6 +133,11 @@ function validatePut(input: Put): Put {
     next: text(input.next, 'next', 2000, true),
     refs: refs(input.refs),
     externalId: input.externalId === '' ? '' : text(input.externalId, 'externalId', 512),
+    ...(input.provenance && {provenance:{
+      basis:['user-report','tool-observation','agent-hypothesis'].includes(input.provenance.basis) ? input.provenance.basis : fail('validation_error','invalid provenance'),
+      source:text(input.provenance.source,'evidence',512), receipt:id(input.provenance.receipt,'receipt'),
+      ...(input.provenance.callId ? {callId:id(input.provenance.callId,'tool call id')} : {}),
+    }}),
     expected: integer(input.expected, 'expected'),
     operation: id(input.operation, 'operation'),
   };
@@ -143,6 +149,7 @@ function inputHash(input: Put): string {
   return sha(JSON.stringify([
     input.kind, input.key, input.outcome, input.summary, input.next,
     input.refs.map((r) => [r.id, r.revision]), input.externalId, input.expected,
+    ...(input.provenance ? [input.provenance] : []),
   ]));
 }
 
@@ -237,6 +244,7 @@ function createSchema(db: Database, expected: string) {
     kind TEXT NOT NULL, outcome TEXT NOT NULL, summary TEXT NOT NULL, next_action TEXT NOT NULL,
     refs TEXT NOT NULL, external_id TEXT NOT NULL, session TEXT NOT NULL,
     operation TEXT NOT NULL, input_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+    provenance TEXT,
     PRIMARY KEY (request, key, version)
   ) WITHOUT ROWID`);
   db.run(`CREATE TABLE operations (
@@ -265,10 +273,19 @@ function createSchema(db: Database, expected: string) {
 function initSchema(db: Database, expected: string) {
   const version = userVersion(db);
   if (version === JOURNAL_SCHEMA_VERSION) return verifyProject(db, expected);
-  if (version !== 0) return fail('storage_unavailable', `journal schema version ${version} is not supported`);
+  if (version !== 0 && version !== 1) return fail('storage_unavailable', `journal schema version ${version} is not supported`);
   writeTransaction(db, () => {
     const current = userVersion(db);
     if (current === JOURNAL_SCHEMA_VERSION) return verifyProject(db, expected);
+    if (current === 1) {
+      verifyProject(db, expected);
+      // Only the derived FTS layout changed; revisions and the revocation chain are untouched.
+      db.run('DROP TRIGGER IF EXISTS memory_insert');
+      db.run('DROP TABLE IF EXISTS memory_fts');
+      db.run('ALTER TABLE revisions ADD COLUMN provenance TEXT');
+      db.run(`PRAGMA user_version = ${JOURNAL_SCHEMA_VERSION}`);
+      return;
+    }
     if (current !== 0 || tableCount(db) !== 0) return fail('storage_unavailable', 'journal database is not recognized');
     createSchema(db, expected);
   });
@@ -368,6 +385,7 @@ function toEntry(row: Row): Entry {
     next: String(row.next_action),
     refs: JSON.parse(String(row.refs)) as Ref[],
     externalId: String(row.external_id),
+    ...(typeof row.provenance==='string' ? {provenance:JSON.parse(row.provenance)} : {}),
   };
 }
 
@@ -382,6 +400,7 @@ export function entryDigest(entry: Entry): string {
   return sha(JSON.stringify([
     entry.request, entry.key, entry.version, entry.kind, entry.session, entry.outcome,
     entry.summary, entry.next, entry.refs.map((r) => [r.id, r.revision]), entry.externalId,
+    ...(entry.provenance ? [entry.provenance] : []),
   ]));
 }
 
@@ -458,11 +477,11 @@ function indexMemory(db: Database) {
   if (db.query("SELECT 1 FROM sqlite_master WHERE name='memory_fts'").get()) return;
   writeTransaction(db, () => {
     if (db.query("SELECT 1 FROM sqlite_master WHERE name='memory_fts'").get()) return;
-    db.run('CREATE VIRTUAL TABLE memory_fts USING fts5(summary, next_action, request UNINDEXED, key UNINDEXED)');
-    db.run("INSERT INTO memory_fts SELECT summary,next_action,request,key FROM head WHERE kind IN ('memory','checkpoint') AND status='live'");
+    db.run('CREATE VIRTUAL TABLE memory_fts USING fts5(summary, next_action, external_id, evidence, request UNINDEXED, key UNINDEXED)');
+    db.run("INSERT INTO memory_fts SELECT summary,next_action,external_id,json_extract(provenance,'$.source'),request,key FROM head WHERE kind IN ('memory','checkpoint') AND status='live'");
     db.run(`CREATE TRIGGER memory_insert AFTER INSERT ON revisions WHEN NEW.kind IN ('memory','checkpoint') BEGIN
       DELETE FROM memory_fts WHERE NEW.version>1 AND request=NEW.request AND key=NEW.key;
-      INSERT INTO memory_fts(summary,next_action,request,key) SELECT NEW.summary,NEW.next_action,NEW.request,NEW.key WHERE NEW.status='live'; END`);
+      INSERT INTO memory_fts SELECT NEW.summary,NEW.next_action,NEW.external_id,json_extract(NEW.provenance,'$.source'),NEW.request,NEW.key WHERE NEW.status='live'; END`);
   });
 }
 
@@ -595,12 +614,13 @@ export function openJournal(binding: Binding): Journal {
             kind: value.kind, key: value.key, version, request: req, session: ses,
             outcome: value.outcome, summary: value.summary, next: value.next,
             refs: value.refs, externalId: value.externalId,
+            ...(value.provenance && {provenance:value.provenance}),
           };
           db.query(`INSERT INTO revisions(request, key, version, status, kind, outcome, summary, next_action,
-              refs, external_id, session, operation, input_hash, created_at)
-            VALUES (?, ?, ?, 'live', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+              refs, external_id, session, operation, input_hash, created_at, provenance)
+            VALUES (?, ?, ?, 'live', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
             req, value.key, version, value.kind, value.outcome, value.summary, value.next,
-            JSON.stringify(value.refs), value.externalId, ses, value.operation, hash, at);
+            JSON.stringify(value.refs), value.externalId, ses, value.operation, hash, at, value.provenance ? JSON.stringify(value.provenance) : null);
           db.query(`INSERT INTO events(request, key, operation, input_hash, version, event, session, created_at)
             VALUES (?, ?, ?, ?, ?, 'put', ?, ?)`).run(req, value.key, value.operation, hash, version, ses, at);
           db.query(`INSERT INTO operations(request, operation, input_hash, key, version, result, created_at)

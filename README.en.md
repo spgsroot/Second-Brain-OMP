@@ -8,97 +8,34 @@ Second Brain is a project-scoped memory extension for OMP development and operat
 
 ## Set up one project
 
-You need OMP, Bun, and Rust with Cargo. The documented setup was tested on macOS arm64 with OMP 19.4.0 and Bun 1.4.4. Python and an existing GitMark index are not required. Since `0.1.0-rc.4`, no model allowlist is needed; old `models` fields are ignored. Run the following in one Bash shell, starting in the plugin repository or unpacked source archive.
+This is an OMP extension. The journal requires OMP and Bun; Rust with Cargo is needed only for Markdown retrieval. Live OMP sessions were tested on macOS arm64 with OMP 19.4.0 and Bun 1.4.4. The Rust worker, journal, project setup and retrieval were also tested in a Linux arm64 container. The repository includes an [Ubuntu/macOS test matrix](.github/workflows/test.yml). Windows is not supported.
 
-### 1. Build the search worker
+Start in the plugin checkout. Choose two existing directories: the project and the KB. `init` creates the private policy and project loader, with no approved notes. Omit `--memory` for runbook-only access.
 
 ```bash
 export PLUGIN_DIR="$(pwd -P)"
-cargo build --locked --release --manifest-path "$PLUGIN_DIR/native/Cargo.toml"
-test -x "$PLUGIN_DIR/native/target/release/brain-kb-worker"
-```
-
-Choose two existing directories: the project from which you run `omp`, and a knowledge base containing `runbook.md`. For a smoke test, the Markdown file can contain:
-
-```markdown
----
-status: active
-title: Verify a restored backup
----
-# Verify a restored backup
-After restoring the backup, open the control file and compare its SHA-256 digest.
-```
-
-### 2. Approve a specific revision for the project
-
-```bash
 read -r -p 'Project directory: ' WORKTREE
-read -r -p 'Directory containing runbook.md: ' KB_ROOT
-export WORKTREE KB_ROOT
+read -r -p 'Notes directory: ' KB_ROOT
+POLICY=$(bun setup.ts init "$WORKTREE" "$KB_ROOT" --memory)
 ```
 
-This writes a private binding for the physical project path and the SHA-256 of the file's exact bytes. It refuses to overwrite an existing policy.
+For Markdown retrieval, build the worker and approve a revision. `runbook.md` below is an existing note with `status: active` in its YAML frontmatter. `review` shows the entire file and the digest of those exact bytes. Inspect it, then paste the digest; `approve` refuses a changed file.
 
 ```bash
-POLICY=$(bun - <<'JS'
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, basename, join } from 'node:path';
-import { homedir } from 'node:os';
-import { createHash } from 'node:crypto';
-import { projectPolicy } from './binding.ts';
-process.umask(0o077);
-const work = realpathSync(process.env.WORKTREE), kb = realpathSync(process.env.KB_ROOT);
-const policy = projectPolicy(work), key = basename(policy, '.json');
-const state = join(homedir(), '.local', 'share', 'omp-second-brain', key);
-const file = 'runbook.md', source = join(kb, file);
-if (realpathSync(source) !== source) throw Error('Choose a file without symlinks');
-const hash = createHash('sha256').update(readFileSync(source)).digest('hex');
-for (const dir of [dirname(policy), state]) mkdirSync(dir, {recursive:true, mode:0o700});
-writeFileSync(policy, JSON.stringify({project:'my-project', worktrees:[work],
-  kbRoot:kb, stateDir:realpathSync(state),
-  files:{[file]:hash}}, null, 2), {flag:'wx', mode:0o600});
-console.log(policy);
-JS
-)
+cargo build --locked --release --manifest-path native/Cargo.toml
+bun setup.ts review "$WORKTREE" runbook.md
+read -r -p 'SHA-256 of reviewed bytes: ' HASH
+bun setup.ts approve "$WORKTREE" runbook.md "$HASH"
+cd "$WORKTREE" && omp
 ```
 
-You must own the policy file (`0600`), its parent directory (`0700`), and the state directory (`0700`). Keep state outside the project and the knowledge base. If a note changes, review the new revision, update its approved hash, and start a new OMP session. Recomputing hashes automatically on startup would silently approve unreviewed content.
-
-### 3. Check the binding
-
-```bash
-cd "$WORKTREE"
-export OMP_BRAIN_BINDING="${POLICY:?Create the binding first}"
-"$PLUGIN_DIR/launch" --no-extensions
-```
-
-Enter `/brain status`. For a fresh setup, expect `project: my-project`, `selected: null`, and an empty `open` list. Ask: “How do we verify a restored backup? Find the runbook with `brain_context` and check its revision with `brain_read`.” With the sample above, the answer should cite `runbook.md` and mention the SHA-256 comparison. Exit OMP before the next step.
-
-### 4. Enable discovery for ordinary `omp` sessions
-
-From the project directory, create a loader with a relative import. Keep the plugin at the referenced location. The loader contains no key, model name, or knowledge-base path.
-
-```bash
-bun - <<'JS'
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
-const dir = resolve('.omp/extensions');
-mkdirSync(dir, {recursive:true});
-const src = relative(dir, resolve(process.env.PLUGIN_DIR, 'extension.ts'));
-writeFileSync(resolve(dir, 'second-brain.ts'),
-  `export { default } from ${JSON.stringify('./' + src)};\n`, {flag:'wx'});
-JS
-unset OMP_BRAIN_BINDING
-omp
-```
-
-`/brain status` should show the same project without `-e`. By default, OMP looks under `~/.config/omp/second-brain/projects/` using the SHA-256 of the physical working-directory path. If `/brain` is missing, check `pwd -P`, the loader file, and whether you started a new session. For an access denial, check the project path and policy permissions. For a rejected note, check its revision hash.
+`/brain status` shows the binding. Use `bun "$PLUGIN_DIR/setup.ts" revoke "$WORKTREE" runbook.md` to withdraw a note, even after deleting it. Review and approve changed bytes explicitly. File approval changes take effect at the next turn without restarting OMP. A different project, state directory, or memory policy requires a new session. Keep the policy (`0600`), its parent and state directory (`0700`) outside the checkout and KB.
 
 ## Search and cross-session memory
 
 `brain_context` returns up to five documents. Its 2,048-byte budget covers the serialized document objects, not the entire model context. `line` is the start of the section; `offset` is the start of the excerpt in the full text, in UTF-16 code units. `excerpt: true` means the text is incomplete. If `requiresRead: true`, a nearby warning may be missing. Before applying a procedure, use `brain_read` with `type: source` and the returned `id` and `revision`. When `stale: true`, verify the procedure is still current.
 
-For **conversation memory**, add `"conversationMemory": true` to the private policy and start a new session. Without it, conversation facts are not saved. No slash command is needed to remember a fact or ask about it later. The agent can call `brain_remember` during its ordinary turn with a short, exact quote. User statements remain user reports, not independently verified facts. For a successful `bun test`, `cargo test`, or `pytest` run, the agent can save the command without its terminal output. There is no background model call after a reply, on a timer, or at shutdown.
+With conversation memory enabled, `brain_remember` accepts a user quote (`quote`) or an engineering finding (`note`) grounded in the current turn. Supply either an exact `userEvidence` excerpt or a host-issued observation `receipt`. Supported observations: reading project source, `bun test`, `pytest`, `cargo test`, and `gh run view ID --json databaseId,status,conclusion`. No complete source files or terminal output are stored. A paraphrase or causal inference is labeled an agent hypothesis; a failed test alone is not proof of a race.
 
 Preserve the detail the next engineer needs. A developer may need to know why a handler preserves event order and which test checks it. An operator may need “rollback started in staging; outcome unknown; check the service version.” Starting a rollback is not evidence that it succeeded. Check the current state before acting.
 
@@ -106,12 +43,14 @@ On a later turn the extension retrieves up to five lexical matches from the proj
 
 The journal lives at `stateDir/second-brain/PROJECT/journal.db`. Recalled excerpts may reach the selected model provider. The plugin does not copy the whole conversation. “Do not remember” pauses conversation memory for the rest of the session; it does not erase older records or OMP's transcript.
 
+Relevant historical records and their sources are shown before the answer. A sensitive turn skips conversation-memory search and writes without removing the memory instructions from the system prefix. “Don't save the draft yet” refers to the draft; “do not remember” and “don't save this to memory” pause memory for the session. Pattern checks cannot detect every secret.
+
 ### Manual journal commands
 
 | Task | Action |
 | --- | --- |
 | Start a task | `/brain new`. The request does not appear in the saved list until it has an entry. |
-| Save an evidence-backed checkpoint | The agent calls `brain_checkpoint`. Summary, next step, and any nonempty external ID must be exact quotes from approved sources. Reconcile unknown external outcomes before retrying. |
+| Save a checkpoint | Give `brain_checkpoint` a current `receipt` or `userEvidence` and a proposed next check. Use `outcome: unknown` for unresolved external work. An operational `observed` outcome requires the exact terminal tool observation. For a runbook-backed checkpoint, use `refs` and approved excerpts as before. |
 | Resume a particular request | Find its UUID using `/brain status`, then `/brain use UUID`. Read the latest checkpoint using `brain_read` with `type: entry` and `key: checkpoint`. |
 | Correct an entry | Read its current version first. Use `expected: 0` for creation or the version just read for replacement. If the response is lost, retry the same payload with the same operation UUID. |
 | Review or retract a lesson | `brain_propose` saves a candidate for human review, not a rule. `/brain list` displays keys and versions; `/brain retract KEY VERSION` retracts an entry. The owner edits the actual runbook. |
@@ -189,9 +128,10 @@ Run from the plugin root. Tests and audit scripts are not included in the packed
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo test --locked --manifest-path native/Cargo.toml
 cargo build --locked --release --manifest-path native/Cargo.toml
-bun test binding.test.ts kb.test.ts journal.test.ts
+bun test binding.test.ts kb.test.ts journal.test.ts privacy.test.ts observations.test.ts setup.test.ts
+bun tools/handoff-eval.ts
 python3 tools/test_check_release.py -q
 python3 tools/check_release.py --git-history --private-denylist "$PRIVATE_DENYLIST"
 ```
 
-`PRIVATE_DENYLIST` points to your private file of strings that must not appear in the distribution. The audit checks reachable Git history and the actual `npm pack` archive against reviewed source. The package contains source code, not a local binary, access policies, or notes. Pattern checks supplement human review. The npm package is private (`private: true`); the project does not grant a general redistribution license.
+`handoff-eval.ts` compares journal and runbook retrieval with a plain `HANDOFF.md` baseline. All three passed 7/7 public synthetic queries: the right entry with the next check and outcome, both entries on an ambiguous query, or no match. This does not establish superiority on production tasks. `PRIVATE_DENYLIST` points to your private list of excluded strings. The source archive contains neither a local database nor operator notes. The project is [MIT licensed](LICENSE); see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for upstream material.
