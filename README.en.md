@@ -300,12 +300,31 @@ The low-level commands are `requests`, `recall [--query]`, `list --request`,
 --session --operation UUID`. `gitmark brain config-path WORKTREE` prints the
 binding path; `gitmark brain config PATH` prints the binding JSON.
 
+## Rust performance acceptance
+
+The [reproducible benchmark](bench/README.md) includes the synthetic corpus generator,
+pinned Python oracle, tests and [accepted measurements](bench/perf/EVIDENCE.md).
+On an Apple M1 Pro, 1,000 documents / 10,000 sections / 46 queries gave:
+
+| Scenario | Rust p95 | Target |
+| --- | ---: | ---: |
+| Resident search with excerpts | 18.05 ms | 20 ms |
+| Standalone CLI search | 43.99 ms | 50 ms |
+| Eight warmed agent processes | 18.94 ms | twice the single-process p95 |
+
+The accepted run matched 46/46 result packets, 40/40 source reads and 46/46 CLI
+ordered-ID lists against the pinned reference. Rust CLI p95 was 4.66 times faster
+than Python CLI. Peak search RSS was 16.88 MiB for native packets versus 19.92 MiB
+for Python rows; CLI peaks were 17.98 and 24.47 MiB respectively. These boundaries
+are different: the Python resident baseline does not prepare packets. This is a
+synthetic, single-machine result, not a Linux performance or production-quality claim.
+
 ## Historical measurements
 
 The tables below were measured on the **prior implementation**: the Python
 engine and its Rust search worker, before the full Rust OntoShip cutover.
-They are retained as history. They do not describe the current build, and the
-current build has not been benchmarked here.
+They are retained as history and do not describe the current build. Use the
+Rust performance acceptance section above for the current implementation.
 
 Each cell is p50 / p95 latency in milliseconds. The private corpus had 30
 working notes, 16 questions and 48 timed calls per implementation. The
@@ -370,9 +389,8 @@ sorted order, not relevance order. Keyword mode uses up to three long,
 meaningful words from the question, without gold-answer hints. AST patterns
 match structure rather than literal text.
 
-The acceptance thresholds in the implementation plan are targets, not measured
-results. New measurements for the full Rust core will be published separately
-with the same corpora and queries.
+The full Rust measurements, exact build hashes, rejected earlier runs and
+methodology changes are documented in [benchmark evidence](bench/perf/EVIDENCE.md).
 
 ## Verification from a Git checkout
 
@@ -384,6 +402,7 @@ cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo test --locked --manifest-path native/Cargo.toml
 cargo build --locked --release --manifest-path native/Cargo.toml
 bun test binding.test.ts kb.test.ts journal.test.ts setup.test.ts rpc.test.ts extension.test.ts
+bun test bench/perf
 bun tools/handoff-eval.ts
 python3 tools/test_check_release.py -q
 python3 tools/check_release.py --git-history --private-denylist "$PRIVATE_DENYLIST"
@@ -397,7 +416,7 @@ the release self-test on Ubuntu and macOS.
 
 The npm payload contains the production Rust source tree, Cargo manifests, the
 thin TypeScript adapters, the command/skill/manifest layer and the docs. It
-excludes `native/tests`, `tools`, pilot data and build output. Build the binaries locally; the package does not
+excludes `native/tests`, `tools`, `bench` and build output. Build the binaries locally; the package does not
 ship them.
 
 `handoff-eval.ts` compares journal and runbook retrieval with a plain
