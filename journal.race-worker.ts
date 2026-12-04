@@ -1,15 +1,12 @@
-import type { Binding } from './contracts';
-import { JournalError, openJournal } from './journal';
+import type {Binding} from './contracts';
+import {JournalError, openJournal} from './journal';
 
 // Child process for the real competing-writers test. Every confirmed put is replayed
 // once with the same operation key to prove lost-response idempotency under contention.
 const [stateDir, project, writer, roundsText] = process.argv.slice(2);
 if (!stateDir || !project || !writer || !roundsText) throw new Error('race worker arguments are invalid');
-const binding: Binding = {
-  project, worktrees: [stateDir], stateDir,
-  kbRoot: stateDir, files: {},
-};
-const journal = openJournal(binding);
+const binding: Binding = {project, worktrees: [stateDir], stateDir, kbRoot: stateDir};
+const journal = await openJournal(binding);
 const rounds = Number(roundsText);
 const versions: number[] = [];
 try {
@@ -17,9 +14,9 @@ try {
     const operation = `op-${writer}-${round}`;
     let entry = null;
     for (let attempt = 0; attempt < 10000 && !entry; attempt++) {
-      const head = journal.read('race', 'k');
+      const head = await journal.read('race', 'k');
       try {
-        entry = journal.put('race', `s${writer}`, {
+        entry = await journal.put('race', `s${writer}`, {
           kind: 'checkpoint', key: 'k', outcome: 'observed',
           summary: `writer ${writer} round ${round}`, next: 'continue',
           refs: [], externalId: '', expected: head?.version ?? 0, operation,
@@ -30,7 +27,7 @@ try {
       }
     }
     if (!entry) throw new Error('race worker exhausted retries');
-    const replay = journal.put('race', `s${writer}`, {
+    const replay = await journal.put('race', `s${writer}`, {
       kind: 'checkpoint', key: 'k', outcome: 'observed',
       summary: `writer ${writer} round ${round}`, next: 'continue',
       refs: [], externalId: '', expected: entry.version - 1, operation,
@@ -39,6 +36,6 @@ try {
     versions.push(entry.version);
   }
 } finally {
-  journal.close();
+  await journal.close();
 }
 process.stdout.write(`${JSON.stringify(versions)}\n`);

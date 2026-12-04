@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {openJournal} from '../journal';
 import {openKb} from '../kb';
+import type {Kb} from '../contracts';
 
 const records=[
   ['atlas','Atlas staging rollback','Release 418 started, final outcome unknown.','Inspect job 418 before another deployment.','unknown'],
@@ -16,24 +17,24 @@ const records=[
 const cases:[string,string[]][]=[['Atlas staging release',['atlas']],['Vega canary verification',['vega']],['OrderTie regression',['parser']],['export manifest keys',['export']],['snapshot digest',['snapshot']],['rollback',['atlas','vega']],['quasar moonstone',[]]];
 const root=realpathSync(mkdtempSync(join(tmpdir(),'brain-eval-'))), kbRoot=join(root,'notes'),stateDir=join(root,'state'),work=join(root,'work');
 for(const p of [kbRoot,stateDir,work])mkdirSync(p,{mode:0o700});
-const b={project:'eval',worktrees:[work],kbRoot,stateDir,files:{} as Record<string,string>,conversationMemory:true};
-let j=openJournal(b),kb:Awaited<ReturnType<typeof openKb>>|undefined;
+const b={project:'eval',worktrees:[work],kbRoot,stateDir,conversationMemory:true};
+let j=await openJournal(b),kb:Kb|undefined;
 try{
   const sections=[];
   for(const [id,title,summary,next,outcome] of records){
     const body=`# ${title}\n${summary}\nNext: ${next}\nOutcome: ${outcome}`;
     const note=`---\nstatus: active\ntitle: ${title}\n---\n${body}\n`, file=id+'.md';
-    writeFileSync(join(kbRoot,file),note);b.files[file]=createHash('sha256').update(note).digest('hex');
+    writeFileSync(join(kbRoot,file),note);const revision=createHash('sha256').update(note).digest('hex');
     sections.push(`## ${id}\n${body}`);
-    j.put(id,'before-restart',{kind:'checkpoint',key:'checkpoint',expected:0,operation:id,summary:title+'. '+summary,next,outcome,externalId:id==='atlas'?'418':'',refs:[{id:file,revision:b.files[file]}]});
+    await j.put(id,'before-restart',{kind:'checkpoint',key:'checkpoint',expected:0,operation:id,summary:title+'. '+summary,next,outcome,externalId:id==='atlas'?'418':'',refs:[{id:file,revision}]});
   }
-  const handoff=join(work,'HANDOFF.md');writeFileSync(handoff,sections.join('\n\n'));j.close();j=openJournal(b);kb=await openKb(b);
+  const handoff=join(work,'HANDOFF.md');writeFileSync(handoff,sections.join('\n\n'));await j.close();j=await openJournal(b);kb=await openKb(b);
   const flat=readFileSync(handoff,'utf8').trim().split(/^## /m).filter(Boolean);
   const scores={handoff:0,journal:0,runbook:0};
   for(const [query,target] of cases){
     const terms=query.toLowerCase().split(/\s+/);
     const baseline=flat.map(text=>({id:text.split('\n')[0],text,score:terms.filter(t=>text.toLowerCase().includes(t)).length})).filter(x=>x.score).sort((a,b)=>b.score-a.score);
-    const journal=j.recall(query), packet=await kb.search(query);
+    const journal=await j.recall(query), packet=await kb.search(query);
     const hit=packet.results[0], kbText=hit?(await kb.read(hit.id,hit.revision)).text:'';
     const label=records.find(r=>r[0]===target[0]);
     const score=(ids:string[],next:boolean)=>!target.length?!ids.length:target.length===1?ids[0]===target[0]&&next:target.every(id=>ids.slice(0,5).includes(id));
@@ -45,4 +46,4 @@ try{
   }
   console.log(JSON.stringify({cases:cases.length,passed:scores,metric:'single: top-1 with expected next check and outcome; ambiguous: all expected in top-5; negative: empty results'}));
   if(scores.journal!==cases.length||scores.runbook!==cases.length)process.exitCode=1;
-}finally{try{await kb?.close();}finally{j.close();rmSync(root,{recursive:true,force:true});}}
+}finally{try{await kb?.close();}finally{await j.close();rmSync(root,{recursive:true,force:true});}}

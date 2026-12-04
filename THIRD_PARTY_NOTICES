@@ -1,4 +1,25 @@
-The following upstream notice applies to the GitMark-derived material in the Rust worker:
+Third-party material
+====================
+
+OntoShip / GitMark
+------------------
+
+The Rust search core, ranking, packet assembly, Markdown discovery and the
+`gitmark` CLI are a port of OntoShip GitMark 0.3.1. The HTML map template and
+its browser JavaScript in `native/src/cli/map_template.rs` are the upstream
+asset. The pinned reference snapshot is
+
+  repository: https://github.com/vakovalskii/ontoship
+  revision:   cb5de9a4bb6b30654e04777fa2461bf39f9433db
+
+The upstream reference files live under `tools/upstream/ontoship` and are
+excluded from the npm payload. Their hashes are recorded in
+`tools/upstream/ontoship/PROVENANCE.md`.
+
+The command definitions, skills, ontology reference and plugin manifests under
+`commands/`, `skills/` and `.claude-plugin/` are adapted from the same revision.
+Original hashes and the changes made for the Rust delivery are recorded in the
+same provenance file.
 
 MIT License
 
@@ -21,3 +42,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Second Brain journal oracle
+---------------------------
+
+The frozen pre-cutover TypeScript files under
+`tools/upstream/second-brain-journal` are this project's own MIT-licensed
+material. Their revision, hashes and license text are recorded in
+`tools/upstream/second-brain-journal/PROVENANCE.md`. They are reference data
+and are excluded from the npm payload.

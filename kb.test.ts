@@ -4,7 +4,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -12,13 +11,16 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { Binding, Kb } from './contracts';
-import { openKb, type KbHit, type SearchPacket } from './kb';
+import type { Binding, Kb, Source } from './contracts';
+import { openKb, type SearchPacket } from './kb';
+import { NativeClient, type Reply } from './rpc';
 
 const roots: string[] = [];
 const kbs: Kb[] = [];
+const clients: NativeClient[] = [];
 
 afterEach(async () => {
+  for (const client of clients.splice(0)) await client.close().catch(() => {});
   for (const kb of kbs.splice(0)) await kb.close().catch(() => {});
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -27,24 +29,22 @@ function note(frontmatter: string, body: string): string {
   return `---\n${frontmatter}\n---\n${body}\n`;
 }
 
+function sha(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 function createCorpus(files: Record<string, string>): { root: string; binding: Binding } {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'kb-test-')));
   roots.push(root);
-  const hashes: Record<string, string> = {};
   for (const [rel, content] of Object.entries(files)) {
     const path = join(root, ...rel.split('/'));
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content, 'utf8');
-    hashes[rel] = createHash('sha256').update(readFileSync(path)).digest('hex');
   }
-  const binding: Binding = {
-    project: 'test-project',
-    worktrees: [root],
-    stateDir: root,
-    kbRoot: root,
-    files: hashes,
+  return {
+    root,
+    binding: { project: 'kb-test', worktrees: [root], stateDir: root, kbRoot: root },
   };
-  return { root, binding };
 }
 
 async function open(binding: Binding): Promise<Kb> {
@@ -53,10 +53,32 @@ async function open(binding: Binding): Promise<Kb> {
   return kb;
 }
 
+function raw(): NativeClient {
+  const client = new NativeClient();
+  clients.push(client);
+  return client;
+}
+
+function packetOf(reply: Reply): SearchPacket {
+  const packet = reply.packet;
+  if (typeof packet !== 'object' || packet === null || !('results' in packet) || !Array.isArray(packet.results)) {
+    throw new Error('search reply has no packet');
+  }
+  return packet as SearchPacket;
+}
+
+function sourceOf(reply: Reply): Source {
+  const source = reply.source;
+  if (typeof source !== 'object' || source === null || !('text' in source) || typeof source.text !== 'string') {
+    throw new Error('read reply has no source');
+  }
+  return source as Source;
+}
+
 test(
   'ranked IDs, aliases and section lines match the GitMark 0.3.1 reference fixture',
   async () => {
-    const { root, binding } = createCorpus({
+    const { binding } = createCorpus({
       'runbooks/cert.md': note(
         'title: "Certificate rotation"\ndescription: "Rotate the saffron certificate"\naliases: [renewal, "saffron card"]\nstatus: active',
         '# Certificate rotation\n\n## Rotation\nStop before deleting the saffron certificate.',
@@ -70,9 +92,6 @@ test(
         '# Payments\n\n## Refund\nRefund cards on dispute.',
       ),
     });
-    const live = join(root, '.gitmark', 'index.db');
-    mkdirSync(dirname(live), { recursive: true });
-    writeFileSync(live, 'sentinel');
     const kb = await open(binding);
     // Frozen output from GitMark on the three invented documents above.
     for (const [query, expected] of [
@@ -80,146 +99,68 @@ test(
       ['renewal', [['runbooks/cert.md', 7]]],
       ['refund cards', [['notes/cards.md', 8], ['runbooks/cert.md', 7]]],
     ] as const) {
-      const packet = (await kb.search(query)) as SearchPacket;
-      expect(packet.results.map(hit=>[hit.id, hit.line])).toEqual(expected);
+      const packet = await kb.search(query);
+      expect(packet.results.map((hit) => [hit.id, hit.line])).toEqual(expected);
     }
-    expect(readFileSync(live, 'utf8')).toBe('sentinel');
-    await kb.close();
   },
   30_000,
 );
 
 test(
-  'changed and removed sources fail closed for search and read',
+  'plain, inactive, opted-out and secret-marked documents are searchable and readable without a hash',
   async () => {
-    const { root, binding } = createCorpus({
-      'runbooks/cert.md': note(
-        'title: "Certificate rotation"\naliases: [renewal]\nstatus: active',
-        '# Rotation\n\n## Step\nKeep the saffron certificate until cutover.',
+    const files: Record<string, string> = {
+      'plain.md': 'ordinary markdown without frontmatter; saffron\n',
+      'runbooks/active.md': note(
+        'title: "Active"\nstatus: active\nverified:\n  - by: human:alice',
+        '# Active\n\n## Step\nsaffron works',
       ),
-      'notes/other.md': note(
-        'title: "Other"\nstatus: active',
-        '# Other\n\n## Step\nUnrelated material.',
-      ),
-    });
-    const kb = await open(binding);
-    const packet = (await kb.search('saffron certificate')) as SearchPacket;
-    const hit = packet.results[0];
-    expect(hit.id).toBe('runbooks/cert.md');
-    const source = await kb.read(hit.id, hit.revision);
-    expect(createHash('sha256').update(source.text, 'utf8').digest('hex')).toBe(hit.revision);
-
-    const path = join(root, 'runbooks/cert.md');
-    writeFileSync(path, note('title: "Certificate rotation"\nstatus: active', '# Rotation\n\nchanged text'), 'utf8');
-    // One changed indexed source invalidates the whole ranking, not just its own hit.
-    await expect(kb.search('saffron certificate')).rejects.toThrow();
-    const editError = await kb.read(hit.id, hit.revision).catch((error: unknown) => String(error));
-    expect(editError).not.toContain('changed text');
-    expect(editError).not.toContain('saffron');
-    const newRevision = createHash('sha256').update(readFileSync(path)).digest('hex');
-    await expect(kb.read(hit.id, newRevision)).rejects.toThrow();
-    const unchanged = await kb.read('notes/other.md', binding.files['notes/other.md']);
-    expect(unchanged.text).toContain('Unrelated material.');
-
-    rmSync(path);
-    await expect(kb.search('saffron certificate')).rejects.toThrow();
-    await expect(kb.read(hit.id, hit.revision)).rejects.toThrow();
-  },
-  30_000,
-);
-
-test(
-  'missing or changed approved bytes refuse the whole corpus at open',
-  async () => {
-    const changed = createCorpus({
-      'note.md': note('title: "Note"\nstatus: active', '# Note\n\n## Step\nsaffron'),
-    });
-    writeFileSync(join(changed.root, 'note.md'), '# changed bytes\n', 'utf8');
-    await expect(openKb(changed.binding)).rejects.toThrow();
-
-    const missing = createCorpus({
-      'note.md': note('title: "Note"\nstatus: active', '# Note\n\n## Step\nsaffron'),
-    });
-    rmSync(join(missing.root, 'note.md'));
-    await expect(openKb(missing.binding)).rejects.toThrow();
-  },
-  30_000,
-);
-
-test(
-  'out-of-root, absolute and symlinked approved paths are refused',
-  async () => {
-    const { root, binding } = createCorpus({
-      'clean.md': note('title: "Clean"\nstatus: active', '# Clean\n\n## Step\nnothing secret'),
-    });
-    const digest = binding.files['clean.md'];
-    await expect(openKb({ ...binding, files: { '../outside.md': digest } })).rejects.toThrow();
-    await expect(openKb({ ...binding, files: { [join(root, 'clean.md')]: digest } })).rejects.toThrow();
-    symlinkSync(join(root, 'clean.md'), join(root, 'linked.md'));
-    await expect(openKb({ ...binding, files: { 'linked.md': digest } })).rejects.toThrow();
-  },
-  30_000,
-);
-
-test(
-  'inactive, opted-out and secret revisions never reach the projection',
-  async () => {
-    const { root, binding } = createCorpus({
-      'active.md': note('title: "Active"\nstatus: active', '# Active\n\n## Step\nsaffron works'),
-      'archived.md': note('title: "Archived"\nstatus: archived', '# Archived\n\n## Step\nsaffron old'),
-      'optout.md': note(
+      'runbooks/archived.md': note('title: "Archived"\nstatus: archived', '# Archived\n\n## Step\nsaffron old'),
+      'notes/optout.md': note(
         'title: "Optout"\nstatus: active\nnoindex: true',
         '# Optout\n\n## Step\nsaffron private',
       ),
-      'remember.md': note(
-        'title: "Remember off"\nstatus: active\nremember: false',
-        '# Remember off\n\n## Step\nsaffron private',
-      ),
-      'memory.md': note(
-        'title: "Memory off"\nstatus: active\nmemory: false',
-        '# Memory off\n\n## Step\nsaffron private',
-      ),
-      'forget.md': note(
-        'title: "Forget"\nstatus: active',
-        '# Forget\n\n## Step\nPlease do not remember the saffron note.',
-      ),
-      'forget-ru.md': note(
-        'title: "Forget RU"\nstatus: active',
-        '# Forget RU\n\n## Step\nНе запоминать эту заметку про saffron.',
-      ),
-      'secret.md': note(
+      'notes/secret.md': note(
         'title: "Secret"\nstatus: active',
-        '# Secret\n\n## Step\nsaffron hidden\ntoken: abcdefgh12345678',
+        '# Secret\n\n## Step\nsaffron hidden\ntoken: fixture-123456',
       ),
-    });
+      'vendor/skipped.md': '# Vendor\n\nsaffron excluded from discovery',
+    };
+    const { binding } = createCorpus(files);
     const kb = await open(binding);
-    const packet = (await kb.search('saffron')) as SearchPacket;
-    expect(packet.results.map((result) => result.id)).toEqual(['active.md']);
-    for (const rel of [
-      'archived.md',
-      'optout.md',
-      'remember.md',
-      'memory.md',
-      'forget.md',
-      'forget-ru.md',
-      'secret.md',
-    ]) {
-      const error = await kb.read(rel, binding.files[rel]).catch((cause: unknown) => String(cause));
-      expect(error).not.toContain('abcdefgh');
-      expect(error).not.toContain('saffron');
+    const packet = await kb.search('saffron');
+    const byId = new Map(packet.results.map((hit) => [hit.id, hit]));
+    for (const rel of Object.keys(files).filter((id) => !id.startsWith('vendor/'))) {
+      const hit = byId.get(rel);
+      expect(hit).toBeDefined();
+      if (!hit) continue;
+      expect(hit.revision).toBe(sha(files[rel]));
+      const source = await kb.read(rel);
+      expect(source.text).toBe(files[rel]);
+      expect(source.revision).toBe(hit.revision);
     }
-    expect(readdirSync(root)).not.toContain('.gitmark');
+    expect(byId.get('runbooks/active.md')?.trust).toBe('human');
+    expect(byId.get('plain.md')?.status).toBe('');
+    expect(byId.get('runbooks/archived.md')?.status).toBe('archived');
+    expect(byId.has('vendor/skipped.md')).toBe(false);
+    const unindexed = await kb.read('vendor/skipped.md');
+    expect(unindexed.text).toBe(files['vendor/skipped.md']);
+    expect((await kb.read('runbooks/archived.md')).text).toContain('saffron old');
+    expect((await kb.read('notes/secret.md')).text).toContain('token: fixture-123456');
+    expect((await kb.read('notes/optout.md')).text).toContain('saffron private');
   },
   30_000,
 );
 
 test(
-  'five ranked hits share 2048 UTF-8 JSON bytes with exact source slices',
+  'five ranked hits share 2048 UTF-8 JSON bytes with exact UTF-16 source slices',
   async () => {
     const files: Record<string, string> = {};
     for (let index = 0; index < 5; index++) {
+      const emoji = index === 0 ? '😀'.repeat(350) : '';
       const body =
         `# Note ${index}\n\n` +
+        `${emoji}padding line\n` +
         'padding line\n'.repeat(120) +
         '\n## Needle section\n' +
         `needle ${index} saffron\n` +
@@ -231,21 +172,21 @@ test(
     }
     const { binding } = createCorpus(files);
     const kb = await open(binding);
-    const packet = (await kb.search('needle saffron')) as SearchPacket;
-    expect(packet.results.length).toBeLessThanOrEqual(5);
+    const packet = await kb.search('needle saffron');
+    expect(packet.results.length).toBe(5);
     expect(packet.bytes).toBeLessThanOrEqual(2048);
     expect(packet.bytes).toBe(
       packet.results.reduce((sum, hit) => sum + Buffer.byteLength(JSON.stringify(hit)), 0),
     );
-    expect(packet.results.length).toBeGreaterThan(0);
     for (const hit of packet.results) {
-      expect(hit.revision).toBe(binding.files[hit.id]);
+      const content = files[hit.id];
+      expect(hit.revision).toBe(sha(content));
       expect(hit.status).toBe('active');
       expect(hit.trust).toBe('unverified');
       expect(hit.stale).toBe(false);
       expect(hit.requiresRead).toBe(false);
       expect(hit.heading).toBe('Needle section');
-      const source = await kb.read(hit.id, hit.revision);
+      const source = await kb.read(hit.id);
       expect(source.text.slice(hit.offset, hit.offset + hit.body.length)).toBe(hit.body);
       expect(source.text.split('\n')[hit.line - 1]).toContain('Needle section');
       expect(hit.body).toContain('needle');
@@ -267,7 +208,7 @@ test(
       'warning.md': note('title: "Warning"\nstatus: active', body),
     });
     const kb = await open(binding);
-    const packet = (await kb.search('saffron status')) as SearchPacket;
+    const packet = await kb.search('saffron status');
     const hit = packet.results[0];
     expect(hit.id).toBe('warning.md');
     expect(hit.excerpt).toBe(true);
@@ -292,12 +233,12 @@ test(
       ),
     });
     const kb = await open(binding);
-    const packet = (await kb.search('saffron procedure')) as SearchPacket;
+    const packet = await kb.search('saffron procedure');
     const stale = packet.results.find((hit) => hit.id === 'stale.md');
     const fresh = packet.results.find((hit) => hit.id === 'fresh.md');
     expect(stale?.stale).toBe(true);
     expect(fresh?.stale).toBe(false);
-    await expect(kb.read('stale.md', binding.files['stale.md'])).resolves.toBeDefined();
+    await expect(kb.read('stale.md')).resolves.toBeDefined();
   },
   30_000,
 );
@@ -320,7 +261,7 @@ test(
     }
     const { binding } = createCorpus(files);
     const kb = await open(binding);
-    const packet = (await kb.search('needle')) as SearchPacket;
+    const packet = await kb.search('needle');
     expect(packet.results.length).toBe(5);
     expect(packet.bytes).toBeLessThanOrEqual(2048);
     for (let index = 0; index < 5; index++) {
@@ -330,54 +271,91 @@ test(
       expect(hit.excerpt).toBe(true);
       expect(hit.body).toContain(`needle ${index}`);
       expect(hit.requiresRead).toBe(index === 0);
-      const source = await kb.read(hit.id, hit.revision);
+      const source = await kb.read(hit.id);
       expect(source.text.slice(hit.offset, hit.offset + hit.body.length)).toBe(hit.body);
     }
   },
   30_000,
 );
 
+// openKb indexes on open and exposes no refresh hook; this drives the documented worker
+// protocol to assert stale-index, latest-read and explicit-refresh behavior only.
 test(
-  'an unavailable search projection does not prevent reading another approved revision',
+  'open reuses a stale index; search does not reindex, latest read is immediate and refresh is explicit',
   async () => {
-    const { root, binding } = createCorpus({
-      'note.md': note('title: "Note"\nstatus: active', '# Note\n\n## Step\nsaffron step'),
-      'other.md': note('title: "Other"\nstatus: active', '# Other\n\nIndependent source.'),
+    const { root } = createCorpus({ 'note.md': 'alpha saffron\n' });
+    const index = join(root, '.gitmark', 'index.db');
+    const client = raw();
+    const opened = await client.request({ cmd: 'open', root, index });
+    expect(opened.ready).toBe(false);
+    await expect(client.request({ cmd: 'search', query: 'saffron' })).rejects.toMatchObject({ code: 'not_found' });
+
+    const indexed = await client.request({ cmd: 'index' });
+    expect(indexed.files).toBe(1);
+    const first = packetOf(await client.request({ cmd: 'search', query: 'alpha' }));
+    const hit = first.results[0];
+    expect(hit.id).toBe('note.md');
+    const oldRevision = hit.revision;
+
+    const resumed = raw();
+    const reopened = await resumed.request({ cmd: 'open', root, index });
+    expect(reopened.ready).toBe(true);
+    const persisted = packetOf(await resumed.request({ cmd: 'search', query: 'alpha' }));
+    expect(persisted.results.map((row) => row.id)).toEqual(['note.md']);
+    await resumed.close();
+
+    writeFileSync(join(root, 'note.md'), 'bravo saffron\n');
+    const stale = packetOf(await client.request({ cmd: 'search', query: 'bravo' }));
+    expect(stale.results).toEqual([]);
+    const latest = sourceOf(await client.request({ cmd: 'read', path: 'note.md' }));
+    expect(latest.text).toBe('bravo saffron\n');
+    expect(latest.revision).not.toBe(oldRevision);
+    const historical = sourceOf(await client.request({ cmd: 'read', path: 'note.md', revision: oldRevision }));
+    expect(historical.text).toBe('alpha saffron\n');
+    await expect(client.request({ cmd: 'read', path: 'note.md', revision: '0'.repeat(64) })).rejects.toMatchObject({
+      code: 'revision_unavailable',
     });
-    const kb = await open(binding);
-    const first = await kb.read('note.md', binding.files['note.md']);
-    expect(first.text).toContain('saffron step');
-    writeFileSync(join(root, 'other.md'), 'changed since approval');
-    await expect(kb.search('saffron')).rejects.toThrow();
-    const again = await kb.read('note.md', binding.files['note.md']);
-    expect(again.text).toBe(first.text);
-    await kb.close();
+
+    const refreshed = await client.request({ cmd: 'index' });
+    expect(refreshed.updated).toBe(1);
+    const fresh = packetOf(await client.request({ cmd: 'search', query: 'bravo' }));
+    expect(fresh.results.map((row) => row.id)).toEqual(['note.md']);
+    await expect(client.request({ cmd: 'read', path: 'note.md', revision: oldRevision })).rejects.toMatchObject({
+      code: 'revision_unavailable',
+    });
   },
   30_000,
 );
 
 test(
-  'close stops the child and removes the private projection',
+  'latest read is path-scoped and an unknown revision is revision_unavailable',
   async () => {
-    const { binding } = createCorpus({
-      'note.md': note('title: "Note"\nstatus: active', '# Note\n\n## Step\nsaffron step'),
-    });
-    const isolated = realpathSync(mkdtempSync(join(tmpdir(), 'kb-tmp-')));
-    roots.push(isolated);
-    const previous = process.env.TMPDIR;
-    process.env.TMPDIR = isolated;
-    try {
-      const kb = await openKb(binding);
-      kbs.push(kb);
-      await kb.search('saffron');
-      await kb.close();
-      expect(readdirSync(isolated)).toEqual([]);
-      await expect(kb.search('saffron')).rejects.toThrow();
-      await kb.close();
-    } finally {
-      if (previous === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = previous;
-    }
+    const { root, binding } = createCorpus({ 'clean.md': 'alpha saffron\n' });
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'kb-outside-')));
+    roots.push(outside);
+    writeFileSync(join(outside, 'outside.md'), 'outside text\n');
+    const kb = await open(binding);
+    await expect(kb.read('../outside.md')).rejects.toMatchObject({ code: 'invalid_input' });
+    await expect(kb.read(join(root, 'clean.md'))).rejects.toMatchObject({ code: 'invalid_input' });
+    await expect(kb.read('missing.md')).rejects.toMatchObject({ code: 'not_found' });
+    symlinkSync(join(root, 'clean.md'), join(root, 'link.md'));
+    await expect(kb.read('link.md')).rejects.toMatchObject({ code: 'not_found' });
+    await expect(kb.read('clean.md', '0'.repeat(64))).rejects.toMatchObject({ code: 'revision_unavailable' });
+    expect((await kb.read('clean.md')).text).toBe('alpha saffron\n');
+  },
+  30_000,
+);
+
+test(
+  'close stops the worker and later calls reject',
+  async () => {
+    const { binding } = createCorpus({ 'note.md': note('title: "Note"\nstatus: active', '# Note\n\n## Step\nsaffron step') });
+    const kb = await open(binding);
+    await kb.search('saffron');
+    await kb.close();
+    await expect(kb.search('saffron')).rejects.toMatchObject({ code: 'closed' });
+    await expect(kb.read('note.md')).rejects.toMatchObject({ code: 'closed' });
+    await kb.close();
   },
   30_000,
 );

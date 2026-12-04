@@ -92,6 +92,111 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("OK: source tree audited", result.stdout)
 
+    def test_package_manifest_lists_exact_release_files(self):
+        package = json.loads((HERE.parent / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(package["files"]),
+            set(CHECK_RELEASE.BASE_DIST) - {"package.json"},
+        )
+
+    def test_release_manifest_covers_exact_native_source_tree(self):
+        native = {p.relative_to(HERE.parent).as_posix() for p in (HERE.parent / "native/src").rglob("*.rs")}
+        packed = {p for p in CHECK_RELEASE.BASE_DIST if p.startswith("native/src/")}
+        self.assertTrue(native)
+        self.assertEqual(packed, native)
+
+    def test_release_manifest_excludes_tests_upstream_and_build_output(self):
+        for prefix in ("native/tests/", "tools/", "pilot/", "native/target/", "target/"):
+            self.assertFalse(
+                any(path.startswith(prefix) for path in CHECK_RELEASE.BASE_DIST),
+                prefix,
+            )
+        self.assertFalse(
+            set(CHECK_RELEASE.RETIRED_BLOBS) & set(CHECK_RELEASE.BASE_DIST)
+        )
+
+    def test_release_manifest_covers_plugin_layer(self):
+        self.assertTrue(CHECK_RELEASE.PLUGIN_LAYER <= CHECK_RELEASE.BASE_DIST)
+        for rel in sorted(CHECK_RELEASE.PLUGIN_LAYER):
+            self.assertTrue((HERE.parent / rel).is_file(), rel)
+
+    def test_plugin_manifests_resolve_relative_paths(self):
+        plugin = json.loads(
+            (HERE.parent / ".claude-plugin/plugin.json").read_text(encoding="utf-8")
+        )
+        market = json.loads(
+            (HERE.parent / ".claude-plugin/marketplace.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(plugin["name"], "gitmark")
+        self.assertEqual(market["name"], "ontoship-rust")
+        entries = {entry["name"]: entry for entry in market["plugins"]}
+        self.assertIn("gitmark", entries)
+        source = Path(entries["gitmark"]["source"])
+        self.assertFalse(source.is_absolute())
+        self.assertNotIn("..", source.parts)
+        root = (HERE.parent / source).resolve()
+        self.assertEqual(root, HERE.parent.resolve())
+        self.assertTrue((root / ".claude-plugin/plugin.json").is_file())
+        for rel in CHECK_RELEASE.PLUGIN_LAYER:
+            self.assertTrue((root / rel).is_file(), rel)
+
+    def test_plugin_layer_calls_rust_gitmark_without_python(self):
+        for rel in sorted(CHECK_RELEASE.PLUGIN_LAYER):
+            if not rel.endswith(".md"):
+                continue
+            text = (HERE.parent / rel).read_text(encoding="utf-8")
+            self.assertNotIn("gitmark.py", text, rel)
+            self.assertNotIn("python3", text, rel)
+        search = (HERE.parent / "skills/kb-search/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("cargo install --locked --path native --bin gitmark", search)
+
+    def test_plugin_layer_references_resolve(self):
+        for source, target in (
+            ("skills/kb-curate/SKILL.md", "ontology.md"),
+            ("skills/kb-curate/ontology.md", "../kb-search/SKILL.md"),
+            ("skills/kb-curate/ontology.md", "../dev-flow/SKILL.md"),
+        ):
+            resolved = (HERE.parent / source).parent.joinpath(target).resolve()
+            self.assertTrue(resolved.is_file(), f"{source} -> {target}")
+
+    def test_packed_tree_rejects_tests_and_upstream_oracle(self):
+        root = self.clean_package()
+        package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        package["files"] = sorted(
+            set(CHECK_RELEASE.BASE_DIST) - {"package.json"}
+            | {"native/tests/rpc.rs", "tools/upstream/ontoship/LICENSE"}
+        )
+        (root / "package.json").write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
+        result = self.run_gate(root)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("unexpected member: native/tests/rpc.rs", output)
+        self.assertIn("unexpected member: tools/upstream/ontoship/LICENSE", output)
+
+    def test_packed_tree_requires_plugin_layer(self):
+        root = self.clean_package()
+        package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        package["files"] = [
+            path
+            for path in package["files"]
+            if not path.startswith(("commands/", "skills/", ".claude-plugin/"))
+        ]
+        (root / "package.json").write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
+        result = self.run_gate(root)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("missing expected member: commands/kb.md", output)
+        self.assertIn("missing expected member: skills/kb-curate/ontology.md", output)
+        self.assertIn("missing expected member: .claude-plugin/plugin.json", output)
+
+    def test_unreviewed_rust_module_fails(self):
+        root = self.clean_package()
+        (root / "native/src/unreviewed.rs").write_text("pub fn extra() {}\n", encoding="utf-8")
+        result = self.run_gate(root)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("unexpected source file: native/src/unreviewed.rs", output)
+
     def test_injected_secret_fails_without_echo(self):
         root = self.clean_package()
         fake_value = "api_key: " + "Q" * 32

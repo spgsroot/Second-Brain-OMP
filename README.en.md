@@ -1,96 +1,326 @@
-# Second Brain for OMP
+Second Brain for OMP
+====================
 
-[Русский (primary README)](README.md)
+[Русский](README.md)
 
-Second Brain is a project-scoped memory extension for OMP development and operations sessions. An agent can look up a runbook in approved Markdown files, cite an exact revision, and resume work from a local SQLite journal after a restart. It can remember a decision and its reason, the test that covers a regression, or the next check for an incident whose outcome is still unknown.
+Second Brain gives every OMP agent the same project memory. A resident Rust
+worker indexes Markdown, answers searches, prepares excerpts and owns the
+SQLite journal. The TypeScript files are transport and event adapters; they do not
+contain retrieval or access rules.
 
-**Search is local; reading a result may not be.** `brain_read` sends the entire approved file, including its metadata, to the model selected in OMP. Switching providers does not narrow the project's access. Keep secrets and other people's personal data out of project memory. Past approval is never permission to carry out another operation.
+**Search is local; reading a result may not be.** `brain_read` sends the whole
+file, including metadata, to the model selected in OMP. Provider routing and
+retention are configured outside this project. Do not put secrets or other
+people's personal data into shared memory.
 
-## Set up one project
+## Shared memory without role gates
 
-This is an OMP extension. The journal requires OMP and Bun; Rust with Cargo is needed only for Markdown retrieval. Live OMP sessions were tested on macOS arm64 with OMP 19.4.0 and Bun 1.4.4. The Rust worker, journal, project setup and retrieval were also tested in a Linux arm64 container. The repository includes an [Ubuntu/macOS test matrix](.github/workflows/test.yml). Windows is not supported.
+There is no file approval list, no revoke command, no required `status:
+active`, and no main-agent-only journal. Any connected agent or subagent can
+search, read, create, revise, retract and restore records in the same store.
+The Rust CLI exposes the same operations.
 
-Start in the plugin checkout. Choose two existing directories: the project and the KB. `init` creates the private policy and project loader, with no approved notes. Omit `--memory` for runbook-only access.
+SHA-256 is a content identifier, not a permission. Search never needs a hash.
+`brain_read` with a revision asks for those exact bytes; it does not ask
+whether an earlier session approved them. A file whose bytes or status
+changed remains readable.
+
+Plain Markdown works without frontmatter. `node_type`, `description`, `tags`,
+`aliases`, `stale_after`, `status` and `trust` are optional metadata. Their
+absence never closes a file. When `status` is absent, the hit's `status` field
+is an empty string. It is not replaced with a fabricated `active` label.
+
+Access to the connected store is the whole permission. It does not grant OS
+access, access to arbitrary filesystem paths, or permission to perform an
+action described by a document. Path handling still rejects traversal and
+symlink escapes.
+
+## Retrieval contract
+
+`brain_context` returns the search packet and the selected checkpoint. It asks
+for up to five ranked documents. The `results` budget is 2,048 bytes of
+serialized hit objects, not the whole model context. The packet carries:
+
+- `results`: hits with `id`, `revision`, `heading`, `line`, `offset`, `trust`,
+  `status`, `stale`, `excerpt`, `requiresRead` and `body`.
+- `bytes`: serialized size of the included hits.
+- `omitted`: candidates left out by the budget.
+- `generation`: the completed index generation used for the answer.
+- `evaluatedAt`: the wall-clock time used for query-time stale evaluation.
+- `refresh`: the index update performed before this search, including
+  `changed`, `generation`, `watched` and `watchFailed`.
+- `project`, `request`, `checkpoint`, `query` and `notice` on the
+  `brain_context` response.
+
+`line` is the start of the section. `offset` is the start of the excerpt in
+the full text, counted in UTF-16 code units. `excerpt: true` means `body` is
+incomplete. `requiresRead: true` means the warning near the match may not fit
+in the excerpt; read the source before applying the procedure.
+
+Search reads one completed index generation in one short transaction. The
+packet never mixes two generations. `brain_context` refreshes the resident
+index before every search: the first call performs an authoritative startup
+sync; later calls apply coalesced file events and fall back to a full refresh
+on rescans, overflow, watcher loss or ignore-file changes. The `refresh` object
+reports `changed`, the completed `generation`, and `watched`/`watchFailed`.
+When the watcher is unavailable, the resident process still performs a full
+refresh no more than once per second and marks `watchFailed: true`.
+
+The standalone `gitmark search` command never rebuilds the index; it exits 1
+when the index is missing or has an old schema. `gitmark index` remains the
+explicit sync command for CLI-only use: it hashes changed files and updates the
+persistent index in one writer transaction, with a shared five-second busy
+deadline.
+
+A read without `revision` returns the current file bytes. A read with a
+revision serves the indexed bytes for that exact revision, even after an
+external edit. If that revision is no longer indexed and the current file has
+a different digest, the read fails with `revision_unavailable`. It never
+substitutes the latest text under an old revision.
+
+### Filtering, stale flags and stat order
+
+`--type`, `--status`, `--service` and `--scope` are applied before each FTS
+channel's candidate limit. A matching document is found even when more than 60
+higher-ranked plans would otherwise fill that channel. This is an intentional
+quality improvement over the upstream candidate limit. It is not a claim of
+generic parity.
+
+`stale` is evaluated at query time against `stale_after`, and the packet exposes
+the evaluation clock as `evaluatedAt`. The index stores the timestamp and the
+content generation separately; elapsed time alone does not create a new
+generation.
+
+`stat` sorts type counts by count descending, then type name ascending, so ties
+are deterministic.
+
+CLI discovery now applies the same connected-store scope as the engine: a
+Markdown file symlink that resolves outside the root is skipped, not read.
+
+## What reaches the model provider
+
+Every attached agent shares the same records. A record written by one agent is
+visible to the others. Retrieved excerpts and `brain_read` output go to the
+selected model provider. Switching providers does not narrow access to the
+store.
+
+Capture checks are separate from read access. Automatic capture is skipped on
+a sensitive turn or for the rest of that agent session after a request not to
+remember; the paused state survives a worker restart. Other agents and reads
+are unaffected. The `brain_remember` tool
+requires a current user quote or a host observation receipt. The `secrets`
+command reports masked findings and exits 1 when it finds something. None of
+these checks hides an existing file or journal record. A secret that already
+reached memory remains readable by every attached agent and can leave with a
+provider request. Pattern checks cannot find every secret.
+
+## Install
+
+Requirements: Rust with Cargo to build the binaries. The OMP adapter runs in
+OMP's Bun host. The standalone `gitmark` binary needs neither Python nor Bun
+at runtime. The code targets macOS and Linux; Windows is not supported.
+
+From this checkout:
 
 ```bash
 export PLUGIN_DIR="$(pwd -P)"
-read -r -p 'Project directory: ' WORKTREE
-read -r -p 'Notes directory: ' KB_ROOT
-POLICY=$(bun setup.ts init "$WORKTREE" "$KB_ROOT" --memory)
+cargo build --locked --release --manifest-path native/Cargo.toml
+cargo install --locked --path native --bin gitmark
+GITMARK="$PLUGIN_DIR/native/target/release/gitmark"
 ```
 
-For Markdown retrieval, build the worker and approve a revision. `runbook.md` below is an existing note with `status: active` in its YAML frontmatter. `review` shows the entire file and the digest of those exact bytes. Inspect it, then paste the digest; `approve` refuses a changed file.
+The build produces `native/target/release/gitmark` and
+`native/target/release/brain-kb-worker`. The OMP adapter spawns that exact
+worker path, so build inside the package before starting OMP.
+
+Choose an existing project directory and an existing notes directory. `init`
+writes the private binding and, with `--extension`, a project loader:
 
 ```bash
-cargo build --locked --release --manifest-path native/Cargo.toml
-bun setup.ts review "$WORKTREE" runbook.md
-read -r -p 'SHA-256 of reviewed bytes: ' HASH
-bun setup.ts approve "$WORKTREE" runbook.md "$HASH"
+read -r -p 'Project directory: ' WORKTREE
+read -r -p 'Notes directory: ' KB_ROOT
+BINDING=$("$GITMARK" brain init "$WORKTREE" "$KB_ROOT" --memory --extension "$PLUGIN_DIR/extension.ts")
+```
+
+Omit `--memory` for runbook-only capture. Reads still work for every attached
+agent. The binding file is created with mode `0600`; the state directory uses
+`0700`. Both default to the home directory and should stay outside the
+checkout and the notes directory.
+
+Start OMP from the project:
+
+```bash
 cd "$WORKTREE" && omp
 ```
 
-`/brain status` shows the binding. Use `bun "$PLUGIN_DIR/setup.ts" revoke "$WORKTREE" runbook.md` to withdraw a note, even after deleting it. Review and approve changed bytes explicitly. File approval changes take effect at the next turn without restarting OMP. A different project, state directory, or memory policy requires a new session. Keep the policy (`0600`), its parent and state directory (`0700`) outside the checkout and KB.
+The loader is `.omp/extensions/second-brain.ts`. If you need to pin a specific
+binding, set `OMP_BRAIN_BINDING` to the printed path. The packaged `launch`
+script requires that variable and starts OMP with `-e extension.ts`. The
+packaged `setup.ts` and `journal-cli.ts` are optional Bun-host wrappers around
+the same native commands.
 
-## Search and cross-session memory
+The loader imports the extension by an absolute path. If you move the plugin
+checkout, update that import and restart OMP. The binding also stores absolute
+KB and state paths; update those paths when moving the data.
 
-`brain_context` returns up to five documents. Its 2,048-byte budget covers the serialized document objects, not the entire model context. `line` is the start of the section; `offset` is the start of the excerpt in the full text, in UTF-16 code units. `excerpt: true` means the text is incomplete. If `requiresRead: true`, a nearby warning may be missing. Before applying a procedure, use `brain_read` with `type: source` and the returned `id` and `revision`. When `stale: true`, verify the procedure is still current.
+To disable the plugin, remove the loader, unset `OMP_BRAIN_BINDING`, and
+restart OMP without `-e`. Notes and journal data stay on disk.
 
-With conversation memory enabled, `brain_remember` accepts a user quote (`quote`) or an engineering finding (`note`) grounded in the current turn. Supply either an exact `userEvidence` excerpt or a host-issued observation `receipt`. Supported observations: reading project source, `bun test`, `pytest`, `cargo test`, and `gh run view ID --json databaseId,status,conclusion`. No complete source files or terminal output are stored. A paraphrase or causal inference is labeled an agent hypothesis; a failed test alone is not proof of a race.
+## Claude Code plugin layer
 
-Preserve the detail the next engineer needs. A developer may need to know why a handler preserves event order and which test checks it. An operator may need “rollback started in staging; outcome unknown; check the service version.” Starting a rollback is not evidence that it succeeded. Check the current state before acting.
+The repository ships local Claude Code plugin files: `.claude-plugin/plugin.json`
+and `.claude-plugin/marketplace.json`, commands `/kb`, `/kb-map`, `/doc`,
+`/onto-doc`, `/ship`, and skills `kb-search`, `kb-curate`, `dev-flow` with the
+bundled ontology reference. The marketplace name is `ontoship-rust`; the plugin
+name stays `gitmark`, and the command names stay unchanged.
 
-On a later turn the extension retrieves up to five lexical matches from the project's records. The agent can use `brain_recall` for past decisions or recent unfinished work. Markdown references on checkpoints are checked again. If two tasks match, the agent can ask which one you mean. Subagents can search and read approved runbooks, but only the main session manages the project journal. A delegated brief is not stored as the user's words, and a subagent's runbook search does not return the parent's checkpoint.
+The text layer calls the Rust `gitmark` binary on PATH. No Python engine or
+wrapper script is bundled. Publication and global plugin installation are
+separate decisions. Attribution is in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+Pinned-snapshot hashes are in `tools/upstream/ontoship/PROVENANCE.md` in the
+repository checkout; the `tools/` tree is not included in the npm payload.
 
-The journal lives at `stateDir/second-brain/PROJECT/journal.db`. Recalled excerpts may reach the selected model provider. The plugin does not copy the whole conversation. “Do not remember” pauses conversation memory for the rest of the session; it does not erase older records or OMP's transcript.
+## Standalone GitMark CLI
 
-Relevant historical records and their sources are shown before the answer. A sensitive turn skips conversation-memory search and writes without removing the memory instructions from the system prefix. “Don't save the draft yet” refers to the draft; “do not remember” and “don't save this to memory” pause memory for the session. Pattern checks cannot detect every secret.
+`gitmark` uses one shared index at `.gitmark/index.db` under the knowledge
+base root. `--root` may be absolute or relative; without it the command looks
+for a Git root. The command surface is implemented in Rust.
 
-### Manual journal commands
-
-| Task | Action |
+| Command | Behaviour |
 | --- | --- |
-| Start a task | `/brain new`. The request does not appear in the saved list until it has an entry. |
-| Save a checkpoint | Give `brain_checkpoint` a current `receipt` or `userEvidence` and a proposed next check. Use `outcome: unknown` for unresolved external work. An operational `observed` outcome requires the exact terminal tool observation. For a runbook-backed checkpoint, use `refs` and approved excerpts as before. |
-| Resume a particular request | Find its UUID using `/brain status`, then `/brain use UUID`. Read the latest checkpoint using `brain_read` with `type: entry` and `key: checkpoint`. |
-| Correct an entry | Read its current version first. Use `expected: 0` for creation or the version just read for replacement. If the response is lost, retry the same payload with the same operation UUID. |
-| Review or retract a lesson | `brain_propose` saves a candidate for human review, not a rule. `/brain list` displays keys and versions; `/brain retract KEY VERSION` retracts an entry. The owner edits the actual runbook. |
-| Leave a task | `/brain leave` clears the selection. “Do not remember” and «не запоминай» in a message, even in a quotation, also clear it. Neither erases the transcript. |
+| `gitmark index` | Build or incrementally update the index. |
+| `gitmark search QUERY` | Ranked hits. `-k N` defaults to 8; `--json`, `--type`, `--status`, `--service` and `--scope all\|live\|history` are available. |
+| `gitmark query COND...` | Query frontmatter directly from Markdown. Use `key=value`, `key!=value`, `key~substring`, `key>value`, `key<value`, `key>=value`, `key<=value`, `key?`, `!key`, and `\|` for alternatives. `--fields` defaults to `path,type,title,status`; `--count-by` and `--json` are available. |
+| `gitmark map` | Write a self-contained HTML tree, document view and link graph. `-o` selects the output; the default is `docs/docs-map.html`. |
+| `gitmark serve` | Serve the map on `127.0.0.1`, port 8799 by default; `-p` changes the port. Ctrl-C exits 0. |
+| `gitmark stat` | Show index statistics. An absent index prints a hint and exits 0. |
+| `gitmark lint [PATHS...]` | Check ontology invariants. `--strict` exits 1 on errors; `--json` and `--baseline REF` are available. A baseline exits 1 only when findings grew, 2 when it cannot compare. |
+| `gitmark health [--json]` | Print the knowledge-base scorecard. |
+| `gitmark toc [--write]` | Check or rebuild `gitmark:toc` blocks. Without `--write`, exits 1 when blocks are stale. |
+| `gitmark secrets [FILES...]` | Report masked token, key and password shapes. Exits 1 when it finds any. |
+| `gitmark attrs [--write]` | Check or append the `merge=union` lines to `.gitattributes`. Without `--write`, exits 1 when lines are missing. |
+| `gitmark version` | Print the GitMark version. |
 
-`/brain export` writes a private JSON file containing the selected request's live entries after checking their references. Retraction cannot recall an answer already shown, an export, or an old backup. Configure provider routing and retention separately.
+Examples:
 
-## Backup, restore, and removal
+```bash
+"$GITMARK" --root "$KB_ROOT" index
+"$GITMARK" --root "$KB_ROOT" search "staging rollback" -k 8 --json
+"$GITMARK" --root "$KB_ROOT" query node_type=runbook status=active --fields path,title
+"$GITMARK" --root "$KB_ROOT" map -o "$KB_ROOT/docs-map.html"
+"$GITMARK" --root "$KB_ROOT" lint --strict
+```
 
-After the first journal entry, create a backup at a new path in a private directory:
+Malformed frontmatter never hides a document. The document stays searchable
+with fallback metadata. `gitmark index` and `gitmark stat` write
+`frontmatter: PATH: reason` lines to stderr and keep the normal summary on
+stdout. The index statistics payload exposes `diagnosticCount` plus at most 100
+detailed diagnostic entries.
+
+## Journal and backup
+
+The resident journal lives at `stateDir/second-brain/PROJECT/journal.db` and
+keeps schema version 2. `revocations.log` is the append-only retraction chain.
+The journal is independent from the search index because entries cannot be
+rebuilt from Markdown.
+
+The tools are available to every agent:
+
+| Tool | Purpose |
+| --- | --- |
+| `brain_context` | Ranked Markdown plus the selected checkpoint. |
+| `brain_read` | Read a source by path and optional revision, or read a journal entry. |
+| `brain_recall` | Search shared history; an empty query returns recent records. |
+| `brain_remember` | Save a user quote or a sourced finding. |
+| `brain_checkpoint` | Save the outcome and next check for the selected request. |
+| `brain_propose` | Save a sourced candidate without editing its source document. |
+
+`brain_remember` takes either `quote` or `note`, not both. A note needs exactly
+one of `userEvidence` or a host `receipt`. A quote must appear in the current
+input. The extension does not ask the model for a background summary after the
+answer.
+
+`brain_checkpoint` takes `summary`, `next`, `outcome` (`unknown` or
+`observed`), an operation UUID, and either up to four `refs` or one piece of
+current-turn evidence. With `refs`, `summary` must appear verbatim in the cited
+revision. `next` is a plan and may be a paraphrase; `externalId` is optional
+and defaults to empty. `observed` is accepted only when a terminal tool receipt
+confirms the result. Read the current checkpoint first: use `expected: 0` for
+creation or the version just read for replacement. Retry a lost response with
+the same operation UUID.
+
+Checkpoint reads carry `refsStatus` (`none`, `verified` or `unavailable`) and,
+when a source moved, `unavailableRefs`. A changed source is reported, not hidden.
+
+Journal writes check the expected version. A concurrent writer gets
+`revision_conflict` instead of silently overwriting the other entry. Operation
+identities make a retry idempotent. A retracted entry stays retracted after an
+old backup is restored.
+
+The `/brain` command supports `status`, `new`, `use REQUEST`, `leave`, `list`,
+`retract KEY VERSION`, and `export`. Export writes a `0600` JSON file into the
+state directory.
+
+Maintenance commands use a binding from `--config FILE` (or its `--policy`
+alias), then `OMP_BRAIN_BINDING`, then the project configuration for the
+current directory:
 
 ```bash
 umask 077
 BACKUP_DIR=$(mktemp -d)
-NEW_BACKUP="$BACKUP_DIR/brain.db"
-bun "$PLUGIN_DIR/journal-cli.ts" backup --policy "$POLICY" --out "$NEW_BACKUP"
+"$GITMARK" brain backup --config "$BINDING" --out "$BACKUP_DIR/brain.db"
+"$GITMARK" brain integrity --config "$BINDING"
+"$GITMARK" brain export --config "$BINDING" --request "$REQUEST"
 ```
 
-Keep the database, its `.manifest.json`, and the `.evidence` directory together. Separately retain the project's current `revocations.log` and an independently confirmed SHA-256 of its bytes. The backup's own hash cannot account for later retractions.
+A backup writes the database, `brain.db.manifest.json`, and
+`brain.db.evidence/` at new paths. It refuses existing paths. The backup is
+complete: if a required historical revision cannot be included, the command
+fails instead of writing an incomplete manifest.
 
-For restore, prepare a new private policy for the **same project** (`RESTORE_POLICY`), a new database path in a private directory (`NEW_DB`), the current revocation log (`CURRENT_REVOCATIONS`), and its confirmed digest (`CONFIRMED_HEAD`):
+Restore prepares a new database for the same project:
 
 ```bash
-bun "$PLUGIN_DIR/journal-cli.ts" restore --policy "$RESTORE_POLICY" \
+"$GITMARK" brain restore --config "$RESTORE_BINDING" \
   --from "$NEW_BACKUP" --out "$NEW_DB" \
   --revocations "$CURRENT_REVOCATIONS" --head "$CONFIRMED_HEAD"
 ```
 
-Do not replace a lost log with an empty file. Place the restored database at `stateDir/second-brain/PROJECT/journal.db` with the confirmed `revocations.log` beside it. Restore the evidence files at their original relative paths under a separate KB root; leave the active Markdown files alone. In a new session, check that the checkpoint opens and references the intended revision. To disable the plugin, remove the project loader you created, unset `OMP_BRAIN_BINDING`, and restart OMP without `-e`. Notes and journal data remain on disk.
+`--manifest` and `--evidence` override the default paths next to `--from`.
+`--head` must be the SHA-256 of the authoritative `revocations.log` bytes.
+Restore verifies the backup hash and manifest, the evidence directory and the
+log hash, then reapplies later retractions. It refuses an existing target. Do
+not replace a lost log with an empty file. Place the restored database at
+`stateDir/second-brain/PROJECT/journal.db`, put the confirmed log beside it,
+and check a checkpoint in a new session before resuming work.
 
-## Retrieval benchmarks
+The low-level commands are `requests`, `recall [--query]`, `list --request`,
+`read --request --key`, `export [--request]`, `put --request --session
+--input JSON [--expected N]`, and `retract --request --key --expected N
+--session --operation UUID`. `gitmark brain config-path WORKTREE` prints the
+binding path; `gitmark brain config PATH` prints the binding JSON.
 
-Each cell is **p50 / p95 latency in milliseconds**. The private corpus comprised 30 working notes, 16 questions, and 48 timed calls per implementation. The synthetic corpora contained 50 notes (500 sections) and 1,000 notes (10,000 sections), with 46 questions and 138 timed calls each. Each question had one warm-up and three timed calls. Measurements ran on an Apple M1 Pro under macOS with Bun 1.4.4, without flushing the OS cache or invoking a model. The labeled benchmark harness is not distributed with the plugin.
+## Historical measurements
 
-### Ranked retrieval
+The tables below were measured on the **prior implementation**: the Python
+engine and its Rust search worker, before the full Rust OntoShip cutover.
+They are retained as history. They do not describe the current build, and the
+current build has not been benchmarked here.
+
+Each cell is p50 / p95 latency in milliseconds. The private corpus had 30
+working notes, 16 questions and 48 timed calls per implementation. The
+synthetic corpora had 50 notes (500 sections) and 1,000 notes (10,000
+sections), with 46 questions and 138 timed calls each. Each question had one
+warm-up and three timed calls. Measurements ran on an Apple M1 Pro under
+macOS with Bun 1.4.4, without flushing the OS cache or invoking a model. The
+harness was not distributed with the plugin.
+
+### Ranked retrieval, prior implementation
 
 | Implementation | 30 notes | 50 notes | 1,000 notes | Complete hits¹ |
 | --- | ---: | ---: | ---: | ---: |
-| Second Brain, Rust (current) | 16.7 / 28.4 | 19.5 / 24.2 | 312.8 / 355.8 | 12 / 40 / 40 |
-| Second Brain, Python (previous) | 27.0 / 35.4 | 16.0 / 21.3 | 245.3 / 291.8 | 12 / 40 / 40 |
+| Second Brain, prior Rust search worker | 16.7 / 28.4 | 19.5 / 24.2 | 312.8 / 355.8 | 12 / 40 / 40 |
+| Second Brain, prior Python engine | 27.0 / 35.4 | 16.0 / 21.3 | 245.3 / 291.8 | 12 / 40 / 40 |
 | Stock GitMark, resident Python | 17.8 / 22.0 | 4.09 / 8.15 | 7.83 / 30.2 | 12 / 40 / 40 |
 | Stock GitMark, standalone CLI | 204.7 / 258.5 | 162.4 / 211.3 | 154.8 / 183.4 | 12 / 40 / 40 |
 | Pilot GitMark, resident Python | 17.1 / 23.9 | 4.43 / 8.30 | 7.72 / 31.6 | 11 / 40 / 40 |
@@ -101,13 +331,29 @@ Each cell is **p50 / p95 latency in milliseconds**. The private corpus comprised
 | FTS5 with OR, lexical only | 0.836 / 1.79 | 0.175 / 0.269 | 0.215 / 1.86 | 8 / 40 / 40 |
 | FTS5 + sqlite-vec, LSA with rank fusion | 0.863 / 1.64 | 0.276 / 0.437 | 0.347 / 2.13 | 10 / 40 / 39 |
 
-¹ A complete hit means **all required files appeared in the first five results**. The denominators are 16, 40, and 40 answerable questions respectively. Each synthetic corpus also had six questions expected to produce no answer; those were scored separately. A file hit does not establish that the excerpt contains the answer.
+¹ A complete hit means all required files appeared in the first five results.
+The denominators are 16, 40 and 40 answerable questions respectively. Each
+synthetic corpus also had six questions expected to produce no answer. A file
+hit does not establish that the excerpt contains the answer.
 
-The implementations do different amounts of work. Second Brain rechecks source hashes and packages up to 2,048 bytes of documents. Pilot adapters package prepared data without rechecking each file per query; the GitMark pilot also uses different file names and indexed metadata. Stock GitMark queries a prepared index without building a Second Brain evidence packet. CLI rows include interpreter startup per query. Index construction is excluded from the table.
+The implementations did different amounts of work. Second Brain rechecked
+source hashes and packaged up to 2,048 bytes of documents. Pilot adapters
+packaged prepared data without rechecking each file per query; the GitMark
+pilot also used different file names and indexed metadata. Stock GitMark
+queried a prepared index without building a Second Brain evidence packet. CLI
+rows include interpreter startup per query. Index construction was excluded
+from the table.
 
-On the working corpus the Rust port and previous Python implementation returned identical packets in all 64 paired calls. On 1,000 notes, the **first result including open and indexing** took 1.77 s in Rust and 7.32 s in Python. Python had lower warm p95 on that corpus. QMD and direct FTS5 often answered in under a millisecond but missed the target file on all 16 working questions with these settings. Adding `sqlite-vec` to lexical OR raised complete hits from 8 to 10 on the working corpus, but reduced them from 40 to 39 on the larger synthetic corpus.
+In that prior run, the Rust worker and the Python engine returned identical
+packets in all 64 paired calls on the working corpus. On 1,000 notes, the
+first result including open and indexing took 1.77 s in Rust and 7.32 s in
+Python. Python had lower warm p95 on that corpus. QMD and direct FTS5 often
+answered in under a millisecond but missed the target file on all 16 working
+questions with these settings. Adding `sqlite-vec` to lexical OR raised
+complete hits from 8 to 10 on the working corpus, but reduced them from 40 to
+39 on the larger synthetic corpus.
 
-### Text and structural search
+### Text and structural search, prior implementation
 
 | Implementation | 30 notes | 50 notes | 1,000 notes | Complete hits¹ |
 | --- | ---: | ---: | ---: | ---: |
@@ -118,20 +364,46 @@ On the working corpus the Rust port and previous Python implementation returned 
 | `ast-grep`, question as AST pattern | 17.9 / 24.8 | 7.10 / 14.9 | 119.5 / 139.6 | 2 / 0 / 0 |
 | `ast-grep`, keywords in Markdown nodes | 85.4 / 95.2 | 23.5 / 51.9 | 424.9 / 455.3 | 2 / 15 / 12 |
 
-These times are for command execution only. `omp grep` runs as a CLI; `rg` and `ast-grep` are OMP shell built-ins. The hit check takes the first five paths in sorted order, not relevance order. Keyword mode uses up to three long, meaningful words from the question, without gold-answer hints. AST patterns match structure rather than literal text. These are controls for finding known terms or shapes, not measures of agent answer quality.
+These times are for command execution only. `omp grep` runs as a CLI; `rg` and
+`ast-grep` are OMP shell built-ins. The hit check takes the first five paths in
+sorted order, not relevance order. Keyword mode uses up to three long,
+meaningful words from the question, without gold-answer hints. AST patterns
+match structure rather than literal text.
+
+The acceptance thresholds in the implementation plan are targets, not measured
+results. New measurements for the full Rust core will be published separately
+with the same corpora and queries.
 
 ## Verification from a Git checkout
 
-Run from the plugin root. Tests and audit scripts are not included in the packed plugin.
+Run from the repository root. Tests, audit scripts and upstream snapshots are
+not included in the packed plugin.
 
 ```bash
 cargo fmt --manifest-path native/Cargo.toml -- --check
 cargo test --locked --manifest-path native/Cargo.toml
 cargo build --locked --release --manifest-path native/Cargo.toml
-bun test binding.test.ts kb.test.ts journal.test.ts privacy.test.ts observations.test.ts setup.test.ts
+bun test binding.test.ts kb.test.ts journal.test.ts setup.test.ts rpc.test.ts extension.test.ts
 bun tools/handoff-eval.ts
 python3 tools/test_check_release.py -q
 python3 tools/check_release.py --git-history --private-denylist "$PRIVATE_DENYLIST"
 ```
 
-`handoff-eval.ts` compares journal and runbook retrieval with a plain `HANDOFF.md` baseline. All three passed 7/7 public synthetic queries: the right entry with the next check and outcome, both entries on an ambiguous query, or no match. This does not establish superiority on production tasks. `PRIVATE_DENYLIST` points to your private list of excluded strings. The source archive contains neither a local database nor operator notes. The project is [MIT licensed](LICENSE); see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for upstream material.
+The release audit calls `npm pack`, compares the archive with an explicit
+production allowlist, and rejects unexpected files, test trees, oracle
+snapshots, symlinks, binaries, secret-like literals and private strings. The
+CI matrix runs format, Rust tests, a release build, the Bun adapter tests and
+the release self-test on Ubuntu and macOS.
+
+The npm payload contains the production Rust source tree, Cargo manifests, the
+thin TypeScript adapters, the command/skill/manifest layer and the docs. It
+excludes `native/tests`, `tools`, pilot data and build output. Build the binaries locally; the package does not
+ship them.
+
+`handoff-eval.ts` compares journal and runbook retrieval with a plain
+`HANDOFF.md` baseline on public synthetic data. It is a smoke check, not a
+production quality claim.
+
+The project is [MIT licensed](LICENSE). Upstream attribution is in
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES); pinned snapshot hashes are under
+`tools/upstream` in the repository checkout, not in the npm payload.

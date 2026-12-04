@@ -16,3 +16,16 @@ pub struct Ranked {
     pub line: usize,
     pub snippet: String,
 }
+
+/// One ranked source with the snapshot text needed for read-compatible excerpts.
+pub struct Hit {
+    pub id: String,
+    pub revision: String,
+    pub heading: String,
+    pub line: usize,
+    pub trust: String,
+    pub status: String,
+    pub stale: bool,
+    pub snippet: String,
+    pub text: String,
+}
