@@ -1,5 +1,6 @@
 //! Shared fixture helpers for the CLI integration tests.
 
+// gate-allow: each integration-test crate uses a different subset of these shared fixtures.
 #![allow(dead_code)]
 
 use std::fs;

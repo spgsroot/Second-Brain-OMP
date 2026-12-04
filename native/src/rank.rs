@@ -5,6 +5,7 @@
 //! stay compatible. The index is persistent; this module only owns search tables and
 //! ranking, never the corpus scan.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -496,26 +497,116 @@ pub(crate) fn delete_doc_fts(
     Ok(())
 }
 
-fn query_pairs(
+/// File ids for FTS rowids. Every search table row is mapped by `doc_chunks`
+/// (and `documents` for the document table) when it is indexed.
+fn rowid_paths(
     conn: &Connection,
-    select: &str,
-    order: &str,
+    table: &str,
+    column: &str,
+    rowids: &[i64],
+) -> rusqlite::Result<HashMap<i64, String>> {
+    let mut out = HashMap::with_capacity(rowids.len());
+    for batch in rowids.chunks(500) {
+        let sql = format!(
+            "SELECT rowid,{column} FROM {table} WHERE rowid IN ({})",
+            placeholders(batch.len())
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(batch.iter()))?;
+        while let Some(row) = rows.next()? {
+            out.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The candidate cut for one channel: all rowids whose `bm25` is at or above the
+/// `n`th best score. FTS5 streams unsorted matches in rowid order, so ranking here
+/// avoids a SQL sorter that would read the UNINDEXED path column of every hit.
+fn score_rows(
+    conn: &Connection,
+    table: &str,
+    score: &str,
+    match_query: &str,
+    filter: Option<&SearchFilter>,
+    n: i64,
+) -> rusqlite::Result<Vec<(i64, f64)>> {
+    if n <= 0 {
+        return Ok(Vec::new());
+    }
+    let (clause, filter_values) =
+        filter.map_or_else(|| (String::new(), Vec::new()), |filter| filter.clause());
+    let sql = format!("SELECT rowid,{score} FROM {table} WHERE {table} MATCH ?{clause}");
+    let mut values: Vec<Value> = Vec::with_capacity(filter_values.len() + 1);
+    values.push(Value::Text(match_query.to_string()));
+    values.extend(filter_values.into_iter().map(Value::Text));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(values.iter()))?;
+    let mut hits: Vec<(i64, f64)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        hits.push((row.get(0)?, row.get(1)?));
+    }
+    let cut = n as usize;
+    if hits.len() > cut {
+        hits.select_nth_unstable_by(cut - 1, |a, b| {
+            a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal)
+        });
+        let boundary = hits[cut - 1].1;
+        hits.retain(|(_, score)| score.partial_cmp(&boundary) != Some(Ordering::Greater));
+    }
+    Ok(hits)
+}
+
+/// Exact channel cut: rows ordered by `(bm25, path)` with the score-only query above,
+/// paths resolved for the surviving rowids, then equal scores ordered by path (and
+/// rowid, the FTS scan order) before the final `n` rows are taken.
+fn ranked_paths(
+    conn: &Connection,
+    table: &str,
+    score: &str,
     match_query: &str,
     filter: Option<&SearchFilter>,
     n: i64,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
-    let (clause, filter_values) =
-        filter.map_or_else(|| (String::new(), Vec::new()), |filter| filter.clause());
-    let sql = format!("{select}{clause} {order} LIMIT ?");
-    let mut values: Vec<Value> = Vec::with_capacity(filter_values.len() + 2);
-    values.push(Value::Text(match_query.to_string()));
-    values.extend(filter_values.into_iter().map(Value::Text));
-    values.push(Value::Integer(n));
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params_from_iter(values.iter()))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push((row.get(0)?, row.get(1)?));
+    let hits = score_rows(conn, table, score, match_query, filter, n)?;
+    let (path_table, path_column) = if table == "dfts" {
+        ("documents", "id")
+    } else {
+        ("doc_chunks", "doc_id")
+    };
+    let rowids: Vec<i64> = hits.iter().map(|(rowid, _)| *rowid).collect();
+    let mut paths = rowid_paths(conn, path_table, path_column, &rowids)?;
+    let mut rows: Vec<(String, i64, f64)> = hits
+        .into_iter()
+        .filter_map(|(rowid, score)| paths.remove(&rowid).map(|path| (path, rowid, score)))
+        .collect();
+    rows.sort_by(|a, b| {
+        a.2.partial_cmp(&b.2)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    rows.truncate(n as usize);
+    Ok(rows
+        .into_iter()
+        .map(|(path, rowid, _)| (path, rowid))
+        .collect())
+}
+
+/// Chunk text by rowid. FTS5's content table stores the declared columns in order
+/// (`path,lineno,body`), so `c2` is the text the trigram index ranked.
+fn tri_bodies(conn: &Connection, rowids: &[i64]) -> rusqlite::Result<HashMap<i64, String>> {
+    let mut out = HashMap::with_capacity(rowids.len());
+    for batch in rowids.chunks(500) {
+        let sql = format!(
+            "SELECT id,c2 FROM tri_content WHERE id IN ({})",
+            placeholders(batch.len())
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(batch.iter()))?;
+        while let Some(row) = rows.next()? {
+            out.insert(row.get(0)?, row.get(1)?);
+        }
     }
     Ok(out)
 }
@@ -526,14 +617,7 @@ fn chunk_rows(
     filter: Option<&SearchFilter>,
     n: i64,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
-    query_pairs(
-        conn,
-        "SELECT path,rowid FROM fts WHERE fts MATCH ?",
-        "ORDER BY bm25(fts,0,0,2.0,1.0), path",
-        match_query,
-        filter,
-        n,
-    )
+    ranked_paths(conn, "fts", "bm25(fts,0,0,2.0,1.0)", match_query, filter, n)
 }
 
 fn doc_rows(
@@ -542,22 +626,10 @@ fn doc_rows(
     filter: Option<&SearchFilter>,
     n: i64,
 ) -> rusqlite::Result<Vec<(String, usize)>> {
-    let (clause, filter_values) =
-        filter.map_or_else(|| (String::new(), Vec::new()), |filter| filter.clause());
-    let sql = format!(
-        "SELECT path FROM dfts WHERE dfts MATCH ?{clause} \
-         ORDER BY bm25(dfts,0,3.0,1.5), path LIMIT ?"
-    );
-    let mut values: Vec<Value> = Vec::with_capacity(filter_values.len() + 2);
-    values.push(Value::Text(match_query.to_string()));
-    values.extend(filter_values.into_iter().map(Value::Text));
-    values.push(Value::Integer(n));
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params_from_iter(values.iter()))?;
+    let hits = ranked_paths(conn, "dfts", "bm25(dfts,0,3.0,1.5)", match_query, filter, n)?;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
+    for (path, _) in hits {
         if seen.insert(path.clone()) {
             let rank = out.len() + 1;
             out.push((path, rank));
@@ -572,14 +644,7 @@ fn phrase_rows(
     filter: Option<&SearchFilter>,
     n: i64,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
-    query_pairs(
-        conn,
-        "SELECT path,rowid FROM tri WHERE tri MATCH ?",
-        "ORDER BY bm25(tri), path",
-        match_query,
-        filter,
-        n,
-    )
+    ranked_paths(conn, "tri", "bm25(tri)", match_query, filter, n)
 }
 
 fn fuzzy_rows(
@@ -590,23 +655,12 @@ fn fuzzy_rows(
     need: usize,
     filter: Option<&SearchFilter>,
 ) -> rusqlite::Result<Vec<(String, i64)>> {
-    let (clause, filter_values) =
-        filter.map_or_else(|| (String::new(), Vec::new()), |filter| filter.clause());
-    let sql = format!(
-        "SELECT path,rowid,body FROM tri WHERE tri MATCH ?{clause} \
-         ORDER BY bm25(tri), path LIMIT ?"
-    );
-    let mut values: Vec<Value> = Vec::with_capacity(filter_values.len() + 2);
-    values.push(Value::Text(match_query.to_string()));
-    values.extend(filter_values.into_iter().map(Value::Text));
-    values.push(Value::Integer(n));
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let mut rows = stmt.query(params_from_iter(values.iter()))?;
+    let hits = ranked_paths(conn, "tri", "bm25(tri)", match_query, filter, n)?;
+    let rowids: Vec<i64> = hits.iter().map(|(_, rowid)| *rowid).collect();
+    let bodies = tri_bodies(conn, &rowids)?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        let rowid: i64 = row.get(1)?;
-        let body: String = row.get(2)?;
+    for (path, rowid) in hits {
+        let body = bodies.get(&rowid).map(String::as_str).unwrap_or_default();
         let lower = body.to_lowercase();
         let mut found = 0;
         for gram in grams {
@@ -1040,7 +1094,8 @@ fn test_index(docs: &[Document]) -> (Connection, bool) {
     let conn = Connection::open_in_memory().expect("memory database");
     conn.execute_batch(
         "CREATE TABLE documents(rowid INTEGER PRIMARY KEY, id TEXT UNIQUE, title TEXT, \
-             node_type TEXT, status TEXT, trust TEXT, stale_at REAL, revision TEXT, text TEXT);\
+             node_type TEXT, status TEXT, trust TEXT, stale_at REAL, revision TEXT, text TEXT, \
+             service TEXT NOT NULL DEFAULT '');\
          CREATE TABLE doc_chunks(doc_id TEXT NOT NULL, rowid INTEGER PRIMARY KEY);\
          CREATE INDEX doc_chunks_doc ON doc_chunks(doc_id);\
          CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
@@ -1282,5 +1337,129 @@ mod tests {
         assert!(!before[0].stale);
         assert!(at[0].stale);
         assert!(before[0].score > at[0].score);
+    }
+
+    #[test]
+    fn tied_sections_past_the_channel_cut_keep_the_first_section() {
+        let mut body = String::new();
+        for i in 0..70 {
+            body.push_str(&format!("# S{i}\nshared words here\n"));
+        }
+        let docs = vec![doc("tied.md", &body)];
+        let first = ranked(&docs, "shared words", 5);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].line, first[0].heading.as_str()), (1, "S0"));
+        let again = ranked(&docs, "shared words", 5);
+        assert_eq!(
+            (
+                first[0].id.as_str(),
+                first[0].heading.as_str(),
+                first[0].line,
+                first[0].snippet.as_str()
+            ),
+            (
+                again[0].id.as_str(),
+                again[0].heading.as_str(),
+                again[0].line,
+                again[0].snippet.as_str()
+            )
+        );
+        let (conn, tri) = test_index(&docs);
+        assert_eq!(
+            search_all(&conn, tri, "shared words", None)
+                .expect("all")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn equal_scores_cut_at_the_candidate_limit_by_path() {
+        let mut docs: Vec<Document> = (0..70)
+            .map(|i| {
+                let mut d = doc(&format!("d{i:03}.md"), "shared words here\n");
+                d.title = "shared words".into();
+                d
+            })
+            .collect();
+        docs.reverse(); // insertion order must not decide equal-score order
+        let (conn, tri) = test_index(&docs);
+        let rows = search(&conn, tri, "sh", 1, None, true).expect("search");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "d000.md");
+        // A two-character query has no phrase or fuzzy channel, so every channel
+        // cut is 60 and the union must stay at that cut even though 70 docs tie.
+        let all = search_all(&conn, tri, "sh", None).expect("all");
+        assert_eq!(all.len(), 60, "per-channel candidate cut stays at 60");
+        let ids: Vec<&str> = all.iter().map(|row| row.path.as_str()).collect();
+        assert!(ids.iter().all(|id| *id < "d060.md"));
+    }
+
+    #[test]
+    fn filters_run_before_the_candidate_limit() {
+        let mut docs: Vec<Document> = Vec::new();
+        for i in 0..70 {
+            let mut plan = doc(&format!("a{i:03}.md"), "shared words here\n");
+            plan.title = "shared words".into();
+            plan.node_type = "plan".into();
+            docs.push(plan);
+            let mut runbook = doc(&format!("z{i:03}.md"), "shared words here\n");
+            runbook.title = "shared words".into();
+            runbook.node_type = "runbook".into();
+            docs.push(runbook);
+        }
+        let (conn, tri) = test_index(&docs);
+        conn.execute("UPDATE documents SET service='ops' WHERE id='z000.md'", [])
+            .expect("service");
+
+        let types = ["runbook".to_string()];
+        let runbook = SearchFilter {
+            types: Some(&types),
+            statuses: None,
+            services: None,
+            scope: Scope::All,
+        };
+        let rows = search(&conn, tri, "shared words", 1, Some(&runbook), true).expect("typed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "z000.md");
+
+        let services = ["ops".to_string()];
+        let service = SearchFilter {
+            types: None,
+            statuses: None,
+            services: Some(&services),
+            scope: Scope::All,
+        };
+        let rows = search(&conn, tri, "shared words", 1, Some(&service), true).expect("service");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "z000.md");
+
+        let history = SearchFilter {
+            types: None,
+            statuses: None,
+            services: None,
+            scope: Scope::History,
+        };
+        let rows = search(&conn, tri, "shared words", 1, Some(&history), true).expect("history");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "a000.md");
+    }
+
+    #[test]
+    fn search_all_returns_every_fused_file_beyond_positive_k() {
+        let mut docs: Vec<Document> = (0..60)
+            .map(|i| doc(&format!("body/{i:02}.md"), "shared words here\n"))
+            .collect();
+        docs.extend((0..10).map(|i| {
+            let mut d = doc(&format!("title/{i:02}.md"), "unrelated body\n");
+            d.title = "shared words".into();
+            d
+        }));
+        let (conn, tri) = test_index(&docs);
+        let all = search_all(&conn, tri, "shared words", None).expect("all");
+        assert_eq!(all.len(), 70);
+        let top = search(&conn, tri, "shared words", 1, None, true).expect("search");
+        assert_eq!(top.len(), 1);
+        assert!(top[0].path.starts_with("body/"));
     }
 }

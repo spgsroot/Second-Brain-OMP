@@ -768,7 +768,6 @@ impl Engine {
     }
 
     /// Ranked raw rows for CLI filters. Filters run inside every FTS channel before LIMIT.
-    #[allow(clippy::too_many_arguments)]
     pub fn search_raw(
         &mut self,
         query: &str,
@@ -781,7 +780,6 @@ impl Engine {
         typed(self.search_raw_inner(query, limit, types, statuses, services, scope))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search_raw_inner(
         &mut self,
         query: &str,
@@ -825,7 +823,6 @@ impl Engine {
     /// Every fused row best-first, matching Python's negative `-k` slice contract:
     /// per-channel candidate limit 60 and no final truncation. Snippet resolution runs for
     /// every fused row, so this is for the CLI's negative-k path, not the OMP packet path.
-    #[allow(clippy::too_many_arguments)]
     pub fn search_raw_all(
         &mut self,
         query: &str,

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::cli::doc::{self, area_of, as_list, fm_links, py_str, Corpus, Fm};
+use crate::cli::doc::{self, area_of, py_str, Corpus, Fm};
 use crate::cli::json::Json;
 use crate::cli::util::csv;
 
@@ -286,11 +286,4 @@ fn fm_to_json(value: &Fm) -> Json {
                 .collect(),
         ),
     }
-}
-
-// `fm_links` and `as_list` are re-exported through `doc`; referenced here to
-// keep the imports honest for downstream modules that use this file's helpers.
-#[allow(dead_code)]
-fn _keep_imports(fm: Option<&Fm>) -> usize {
-    as_list(fm).len() + fm_links(fm).len()
 }

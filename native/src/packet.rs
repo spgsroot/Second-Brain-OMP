@@ -249,7 +249,25 @@ fn match_start(row: &Hit, query: &str) -> usize {
     start
 }
 
-fn snippet_exec(text: &str, fragment: &str, from: usize) -> Option<(usize, usize)> {
+/// Regexes rebuilt from one snippet are reused within a packet only. A packet holds at
+/// most a handful of hits, so this stays far below any global cache's memory and lifetime.
+const SNIPPET_CACHE_LIMIT: usize = 8;
+
+#[derive(Default)]
+struct SnippetCache {
+    entries: Vec<(String, Regex)>,
+}
+
+fn snippet_exec(
+    text: &str,
+    fragment: &str,
+    from: usize,
+    cache: &mut SnippetCache,
+) -> Option<(usize, usize)> {
+    if let Some((_, regex)) = cache.entries.iter().find(|(key, _)| key == fragment) {
+        let found = regex.find_at(text, from)?;
+        return Some((found.start(), found.end()));
+    }
     let pattern = fragment
         .split_whitespace()
         .map(regex::escape)
@@ -263,12 +281,17 @@ fn snippet_exec(text: &str, fragment: &str, from: usize) -> Option<(usize, usize
         .unicode(true)
         .build()
         .ok()?;
-    let found = regex.find_at(text, from)?;
-    Some((found.start(), found.end()))
+    let found = regex
+        .find_at(text, from)
+        .map(|found| (found.start(), found.end()));
+    if cache.entries.len() < SNIPPET_CACHE_LIMIT {
+        cache.entries.push((fragment.to_string(), regex));
+    }
+    found
 }
 
 // Prefer SQLite's highlighted term inside its native snippet; the snippet itself can exceed budget.
-fn native_match_start(row: &Hit) -> Option<usize> {
+fn native_match_start(row: &Hit, cache: &mut SnippetCache) -> Option<usize> {
     let text = &row.text;
     let section = line_start(text, row.line);
     for fragment in row.snippet.split('…') {
@@ -285,15 +308,16 @@ fn native_match_start(row: &Hit) -> Option<usize> {
         let plain = fragment.replace(['»', '«'], "");
         let plain = plain.trim();
         if !plain.is_empty() {
-            if let Some((whole_start, whole_end)) = snippet_exec(text, plain, section) {
-                if let Some((local_start, _)) = snippet_exec(text, highlighted, whole_start) {
+            if let Some((whole_start, whole_end)) = snippet_exec(text, plain, section, cache) {
+                if let Some((local_start, _)) = snippet_exec(text, highlighted, whole_start, cache)
+                {
                     if local_start < whole_end {
                         return Some(local_start);
                     }
                 }
             }
         }
-        if let Some((fallback, _)) = snippet_exec(text, highlighted, section) {
+        if let Some((fallback, _)) = snippet_exec(text, highlighted, section, cache) {
             return Some(fallback);
         }
     }
@@ -421,10 +445,10 @@ struct Window {
     requires_read: bool,
 }
 
-fn excerpt_window(row: &Hit, query: &str, body_bytes: usize) -> Window {
+fn excerpt_window(row: &Hit, query: &str, body_bytes: usize, cache: &mut SnippetCache) -> Window {
     let text = &row.text;
     let section = line_start(text, row.line);
-    let native = native_match_start(row);
+    let native = native_match_start(row, cache);
     let anchor = native
         .unwrap_or_else(|| match_start(row, query))
         .max(section)
@@ -490,7 +514,13 @@ fn full_hit(row: &Hit) -> KbHit {
     }
 }
 
-fn excerpt(row: &Hit, query: &str, budget: usize, text_utf16_len: usize) -> Result<Option<KbHit>> {
+fn excerpt(
+    row: &Hit,
+    query: &str,
+    budget: usize,
+    text_utf16_len: usize,
+    cache: &mut SnippetCache,
+) -> Result<Option<KbHit>> {
     let mut item = KbHit {
         id: row.id.clone(),
         revision: row.revision.clone(),
@@ -511,7 +541,7 @@ fn excerpt(row: &Hit, query: &str, budget: usize, text_utf16_len: usize) -> Resu
     if left == 0 {
         return Ok(None);
     }
-    let window = excerpt_window(row, query, left);
+    let window = excerpt_window(row, query, left, cache);
     let mut start = window.start;
     let mut requires_read = window.requires_read;
     let mut end = build_end(&row.text, start, left);
@@ -570,11 +600,12 @@ pub fn pack(
 
     let mut results = Vec::new();
     let mut bytes = 0;
+    let mut snippet_cache = SnippetCache::default();
     for (row, text_utf16_len, size) in trials {
         let item = if size <= share {
             full_hit(row)
         } else {
-            match excerpt(row, query, share, text_utf16_len)? {
+            match excerpt(row, query, share, text_utf16_len, &mut snippet_cache)? {
                 Some(item) => item,
                 None => continue,
             }
@@ -720,5 +751,113 @@ mod tests {
         let expected = json_len(&sample).expect("json length") - 2;
         let counted: usize = sample.chars().map(json_char_cost).sum();
         assert_eq!(counted, expected);
+    }
+
+    fn row_with(text: &str, snippet: &str, heading: &str, line: usize) -> Hit {
+        let mut row = hit(text);
+        row.snippet = snippet.into();
+        row.heading = heading.into();
+        row.line = line;
+        row
+    }
+
+    #[test]
+    fn snippet_mapping_keeps_earlier_case_insensitive_context() {
+        let text = "# Section\n\nNEEDLE context HERE\n\nlater needle context here\n";
+        let row = row_with(text, "# »NEEDLE« context HERE", "Section", 1);
+        let earlier = text.find("NEEDLE").expect("uppercase occurrence");
+        let later = text.find("needle").expect("lowercase occurrence");
+        assert!(earlier < later);
+        let mut cache = SnippetCache::default();
+        assert_eq!(native_match_start(&row, &mut cache), Some(earlier));
+        let lower = row_with(text, "# »needle« context HERE", "Section", 1);
+        assert_eq!(native_match_start(&lower, &mut cache), Some(earlier));
+    }
+
+    #[test]
+    fn snippet_mapping_collapses_whitespace_across_newlines_and_crlf() {
+        let text = "##\r\nneedle\tvalue\r\nsecond line\n";
+        let row = row_with(text, "## »needle« value", "", 1);
+        let mut cache = SnippetCache::default();
+        assert_eq!(
+            native_match_start(&row, &mut cache),
+            Some(text.find("needle").expect("needle"))
+        );
+        let spaced = "##   needle\nvalue";
+        let row = row_with(spaced, "## »needle« value", "", 1);
+        assert_eq!(
+            native_match_start(&row, &mut cache),
+            Some(spaced.find("needle").expect("needle"))
+        );
+    }
+
+    #[test]
+    fn snippet_mapping_handles_greek_case_and_combining_marks() {
+        let prefix = "🚀 старт\n";
+        let text = format!("{prefix}ΣΟΦΊΑ needle\n");
+        let row = row_with(&text, "»σοφία« needle", "", 1);
+        let mut cache = SnippetCache::default();
+        assert_eq!(native_match_start(&row, &mut cache), Some(prefix.len()));
+        let decomposed = format!("{prefix}σοφι\u{301}α needle\n");
+        let row = row_with(&decomposed, "»σοφι\u{301}α« needle", "", 1);
+        assert_eq!(native_match_start(&row, &mut cache), Some(prefix.len()));
+        assert_eq!(utf16_len(&decomposed[..prefix.len()]), 9);
+    }
+
+    #[test]
+    fn snippet_mapping_past_a_long_prefix_and_around_a_long_token() {
+        let text = format!("{}# Section\n\nneedle\n", "filler ".repeat(20_000));
+        let row = row_with(&text, "»needle«", "Section", 2);
+        let mut cache = SnippetCache::default();
+        assert_eq!(
+            native_match_start(&row, &mut cache),
+            Some(text.find("needle").expect("needle"))
+        );
+        let token = "ж".repeat(500);
+        let text = format!("## Section\n\n{token} needle\n");
+        let row = row_with(&text, "»needle«", "Section", 1);
+        let packet = pack(&[row], "needle", "g", 0.0, 128).expect("packet");
+        assert!(packet.bytes <= 128);
+        assert_eq!(packet.results.len() + packet.omitted, 1);
+        if let Some(item) = packet.results.first() {
+            assert!(item.body.contains("needle"));
+            assert!(json_len(item).expect("slot size") <= 128);
+        }
+    }
+
+    #[test]
+    fn snippet_mapping_escapes_regex_metacharacters() {
+        let text = "## cost 1.5 * (x+y) \\ path\n";
+        let row = row_with(text, "## »cost« 1.5 * (x+y) \\ path", "", 1);
+        let mut cache = SnippetCache::default();
+        assert_eq!(
+            native_match_start(&row, &mut cache),
+            Some(text.find("cost").expect("cost"))
+        );
+    }
+
+    #[test]
+    fn unmapped_snippet_falls_back_to_the_query_match() {
+        let text = "# Section\n\nsomething else\n\nneedle target\n";
+        let row = row_with(text, "»absent« … absent context", "Section", 1);
+        let mut cache = SnippetCache::default();
+        assert_eq!(native_match_start(&row, &mut cache), None);
+        let window = excerpt_window(&row, "needle", 256, &mut cache);
+        assert_eq!(window.anchor, text.find("needle").expect("needle"));
+    }
+
+    #[test]
+    fn snippet_cache_is_bounded_and_repeated_fragments_agree() {
+        let text = "## needle value\n";
+        let mut cache = SnippetCache::default();
+        let first = snippet_exec(text, "needle value", 0, &mut cache);
+        let second = snippet_exec(text, "needle value", 0, &mut cache);
+        assert_eq!(first, second);
+        assert_eq!(cache.entries.len(), 1);
+        for index in 0..20 {
+            let absent = format!("absent{index}");
+            assert!(snippet_exec(text, &absent, 0, &mut cache).is_none());
+        }
+        assert_eq!(cache.entries.len(), SNIPPET_CACHE_LIMIT);
     }
 }

@@ -352,8 +352,7 @@ impl Journal {
         self.with_inner(|inner| {
             put_inner(
                 inner,
-                &self.log_path,
-                &self.project,
+                self,
                 &request,
                 &session,
                 &input,
@@ -377,16 +376,7 @@ impl Journal {
         let session = validate_id(session, "session")?;
         let operation = validate_id(operation, "operation")?;
         self.with_inner(|inner| {
-            retract_inner(
-                inner,
-                &self.log_path,
-                &self.project,
-                &request,
-                &key,
-                expected,
-                &session,
-                &operation,
-            )
+            retract_inner(inner, self, &request, &key, expected, &session, &operation)
         })
     }
 
@@ -555,17 +545,17 @@ fn setup_database(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn put_inner(
     inner: &mut Inner,
-    log_path: &Path,
-    project: &str,
+    journal: &Journal,
     request: &str,
     session: &str,
     input: &PutInput,
     read_version: Option<u64>,
     input_hash: &str,
 ) -> crate::Result<Entry> {
+    let log_path = &journal.log_path;
+    let project = journal.project.as_str();
     let deadline = busy_deadline();
     let Inner {
         conn, log_cache, ..
@@ -668,17 +658,17 @@ fn put_inner(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn retract_inner(
     inner: &mut Inner,
-    log_path: &Path,
-    project: &str,
+    journal: &Journal,
     request: &str,
     key: &str,
     expected: u64,
     session: &str,
     operation: &str,
 ) -> crate::Result<()> {
+    let log_path = &journal.log_path;
+    let project = journal.project.as_str();
     let deadline = busy_deadline();
     let Inner {
         conn, log_cache, ..
