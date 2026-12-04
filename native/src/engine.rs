@@ -148,7 +148,7 @@ impl Engine {
                 watch_fallback_at: None,
             });
         }
-        let conn = open_connection(index_path)?;
+        let conn = open_connection(index_path, BUSY_DEADLINE)?;
         let ready = schema_ready(&conn).unwrap_or(false);
         let mut stale_schema = !ready;
         let mut trigram = false;
@@ -304,6 +304,14 @@ impl Engine {
             let (added, updated, removed, unchanged) = apply_diff(&tx, &scan.docs, has_trigram)?;
             (has_trigram, added, updated, removed, unchanged)
         };
+
+        // Full sync also merges FTS segments; dirty-path refreshes keep their short write transaction.
+        tx.execute_batch(
+            "INSERT INTO fts(fts) VALUES('optimize'); INSERT INTO dfts(dfts) VALUES('optimize');",
+        )?;
+        if has_trigram {
+            tx.execute("INSERT INTO tri(tri) VALUES('optimize')", [])?;
+        }
 
         let (files, chunks, links) = counts(&tx)?;
         let (diagnostic_count, diagnostics) = diagnostics(&tx)?;
@@ -1053,7 +1061,7 @@ impl Engine {
         if let Some(parent) = self.index_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let conn = open_connection(&self.index_path)?;
+        let conn = open_connection(&self.index_path, BUSY_DEADLINE)?;
         self.conn = Some(conn);
         Ok(())
     }
@@ -1180,18 +1188,40 @@ fn drain_events(receiver: &Receiver<notify::Result<notify::Event>>) -> (WatchEve
     (event, disconnected)
 }
 
-fn open_connection(path: &Path) -> Result<Connection> {
+fn open_connection(path: &Path, busy_deadline: Duration) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.busy_timeout(BUSY_DEADLINE)?;
+    let deadline = Instant::now() + busy_deadline;
+    conn.busy_timeout(busy_deadline)?;
     let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
-        let changed: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        if !changed.eq_ignore_ascii_case("wal") {
-            return Err(engine_err(
-                STORAGE,
-                format!("could not enable WAL journal mode (got {changed})"),
-            ));
+        let mut delay = Duration::from_millis(1);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(engine_err(BUSY, "index busy enabling WAL"));
+            }
+            conn.busy_timeout(remaining)?;
+            let changed: rusqlite::Result<String> =
+                conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0));
+            match changed {
+                Ok(mode) if mode.eq_ignore_ascii_case("wal") => break,
+                Ok(mode) => {
+                    return Err(engine_err(
+                        STORAGE,
+                        format!("could not enable WAL journal mode (got {mode})"),
+                    ))
+                }
+                Err(error) if is_busy(&error) => {
+                    // WAL's lock upgrade may bypass SQLite's busy handler; the failed statement has released its read lock.
+                    std::thread::sleep(
+                        delay.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    delay = (delay * 2).min(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
+        conn.busy_timeout(busy_deadline)?;
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
@@ -1823,6 +1853,28 @@ mod contention_tests {
             Ok(error) => error.code(),
             Err(_) => "untyped",
         }
+    }
+
+    #[test]
+    fn wal_transition_returns_busy_when_a_reader_holds_the_old_journal_mode() {
+        let root = TempDir::new("kb-engine-wal-busy-");
+        let index = root.path.join("index.db");
+        let reader = Connection::open(&index).expect("reader");
+        reader
+            .execute_batch("CREATE TABLE seed(id INTEGER); BEGIN; SELECT * FROM seed;")
+            .expect("hold rollback-mode reader");
+        let timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let error = open_connection(&index, timeout).expect_err("reader blocks WAL conversion");
+        assert_eq!(error_code(error), BUSY);
+        assert!(started.elapsed() >= timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        reader.execute_batch("ROLLBACK").expect("release reader");
+        let conn = open_connection(&index, timeout).expect("enable WAL after release");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("mode");
+        assert_eq!(mode, "wal");
     }
 
     #[test]
