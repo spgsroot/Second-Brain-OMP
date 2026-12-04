@@ -883,6 +883,13 @@ fn already_wal_reader_opens_and_reads_under_active_writer() {
         .search("alpha", 5)
         .expect("read while writer holds lock");
     assert_eq!(results(&packet).len(), 1);
+    assert_eq!(
+        reader
+            .search_raw("alpha", 5, None, None, None, "all")
+            .expect("mapped row read while writer holds lock")
+            .len(),
+        1
+    );
     writer.execute_batch("ROLLBACK").expect("release writer");
 }
 

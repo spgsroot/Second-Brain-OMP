@@ -813,6 +813,8 @@ impl Engine {
             scope,
         };
         let conn = self.conn.as_mut().expect("ready index has a connection");
+        // CLI row reads map index pages instead of filling a fresh private page cache.
+        conn.pragma_update(None, "mmap_size", 64 * 1024 * 1024)?;
         let tx = conn.transaction()?;
         let rows = rank::search_at(
             &tx,
@@ -866,6 +868,7 @@ impl Engine {
             scope,
         };
         let conn = self.conn.as_mut().expect("ready index has a connection");
+        conn.pragma_update(None, "mmap_size", 64 * 1024 * 1024)?;
         let tx = conn.transaction()?;
         let rows = rank::search_all(&tx, self.trigram, query, Some(&filter))?;
         tx.commit()?;
