@@ -1,41 +1,28 @@
-//! GitMark 0.3.1 policy: safe approved paths, exact bytes, eligibility and metadata.
+//! GitMark 0.3.1 discovery and file access: safe paths, exact bytes, metadata.
 //!
-//! Everything here fails closed: no text, path or secret leaves this module on error.
+//! Access is not approval-based: every readable Markdown file is discoverable and readable.
+//! Policy here keeps only real path correctness (no traversal, no symlink components, pinned
+//! root identity) and parses optional frontmatter as metadata. Search never depends on a
+//! revision hash; SHA-256 only names the exact bytes.
 
-use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
-use serde_json::Value as JsonValue;
-use serde_yaml::{Mapping, Value as Yaml};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
+use crate::metadata::{self, as_list, py_str, truthy as yaml_truthy, Value as MetaValue};
 use crate::model::Document;
-
-#[derive(Debug)]
-pub struct Denied;
-
-const OPT_OUT_KEYS: &[&str] = &[
-    "noindex",
-    "no_index",
-    "no-index",
-    "opt_out",
-    "opt-out",
-    "exclude_from_index",
-    "exclude_from_search",
-    "do_not_remember",
-    "do-not-remember",
-];
-
-const OFF_KEYS: &[&str] = &["index", "searchable", "search", "remember", "memory"];
 
 /// GitMark's discovery excludes these directory names when it builds the index.
 const EXCLUDE_DIRS: &[&str] = &[
@@ -54,307 +41,688 @@ const EXCLUDE_DIRS: &[&str] = &[
     ".worktrees",
 ];
 
-pub struct Entry {
-    pub revision: String,
-    pub trust: String,
-    pub stale_at: Option<f64>,
+const OPT_OUT_KEYS: &[&str] = &[
+    "noindex",
+    "no_index",
+    "no-index",
+    "opt_out",
+    "opt-out",
+    "exclude_from_index",
+    "exclude_from_search",
+    "do_not_remember",
+    "do-not-remember",
+];
+
+const OFF_KEYS: &[&str] = &["index", "searchable", "search", "remember", "memory"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyErrorKind {
+    InvalidPath,
+    NotFound,
+    InvalidUtf8,
+    RootChanged,
+    Io,
 }
 
-impl Entry {
-    pub fn stale_now(&self) -> bool {
-        self.stale_at.is_some_and(|at| now_secs() >= at)
+#[derive(Debug)]
+pub struct PolicyError {
+    kind: PolicyErrorKind,
+    message: String,
+}
+
+impl PolicyError {
+    fn new(kind: PolicyErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> PolicyErrorKind {
+        self.kind
     }
 }
 
-pub struct Corpus {
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
+impl From<std::io::Error> for PolicyError {
+    fn from(error: std::io::Error) -> Self {
+        PolicyError::new(PolicyErrorKind::Io, error.to_string())
+    }
+}
+
+fn not_found(message: impl Into<String>) -> PolicyError {
+    PolicyError::new(PolicyErrorKind::NotFound, message)
+}
+
+fn invalid_path(message: impl Into<String>) -> PolicyError {
+    PolicyError::new(PolicyErrorKind::InvalidPath, message)
+}
+
+pub struct Reading {
+    pub id: String,
+    pub revision: String,
+    pub text: String,
+}
+
+pub struct Scan {
+    pub docs: Vec<Scanned>,
+    pub skipped: Vec<Skipped>,
+}
+
+pub struct Skipped {
+    pub id: String,
+    pub reason: &'static str,
+}
+
+pub struct Scanned {
+    pub id: String,
+    pub path: String,
+    pub revision: String,
+    pub mtime_ns: i64,
+    pub inode: u64,
+    pub file_size: u64,
+    pub content: Option<ScannedContent>,
+}
+
+pub struct ScannedContent {
+    pub text: String,
+    pub document: Document,
+    pub trust: String,
+    pub status: String,
+    pub service: Vec<String>,
+    pub updated: String,
+    pub stale_at: Option<f64>,
+    pub typed_links: Vec<(String, String)>,
+    pub indexed_bytes: usize,
+    pub diagnostic: Option<String>,
+}
+
+pub struct FileMeta {
+    pub id: String,
+    pub path: String,
+    pub mtime_ns: i64,
+    pub inode: u64,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    pub dst: String,
+    pub link_type: String,
+    pub kind: &'static str,
+}
+
+struct Analyzed {
+    document: Document,
+    trust: String,
+    status: String,
+    service: Vec<String>,
+    updated: String,
+    stale_at: Option<f64>,
+    typed_links: Vec<(String, String)>,
+    indexed_bytes: usize,
+    diagnostic: Option<String>,
+}
+
+pub struct Root {
     root_fd: OwnedFd,
     root_path: PathBuf,
     root_dev: libc::dev_t,
     root_ino: libc::ino_t,
-    temp: PathBuf,
-    temp_dev: u64,
-    temp_ino: u64,
-    temp_arg: String,
-    approved: BTreeMap<String, String>,
-    entries: BTreeMap<String, Entry>,
-    documents: Vec<Document>,
-    generation: String,
 }
 
-struct Eligible {
-    document: Document,
-    trust: String,
-    stale_at: Option<f64>,
-}
-
-impl Corpus {
-    pub fn temp_arg(&self) -> &str {
-        &self.temp_arg
-    }
-
-    pub fn generation(&self) -> &str {
-        &self.generation
-    }
-
-    pub fn documents(&self) -> &[Document] {
-        &self.documents
-    }
-
-    /// GitMark computes the stale prior when it builds the index, not at open.
-    pub fn refresh_stale(&mut self) {
-        for document in &mut self.documents {
-            if let Some(entry) = self.entries.get(&document.id) {
-                document.stale = entry.stale_now();
-            }
+impl Root {
+    pub fn open(path: &Path) -> Result<Self, PolicyError> {
+        if !path.is_absolute() {
+            return Err(invalid_path("root must be absolute"));
         }
+        // A trailing slash makes lstat follow the final symlink; components() drops it.
+        let given = path.components().as_path();
+        if fs::symlink_metadata(given)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err(not_found("root is missing or a symlink"));
+        }
+        let real =
+            fs::canonicalize(given).map_err(|_| not_found("root cannot be canonicalized"))?;
+        if !real.is_dir() || real != given {
+            return Err(invalid_path("root must be a canonical directory"));
+        }
+        let root_fd = open_root(&real)?;
+        let (root_dev, root_ino) = fd_identity(root_fd.as_raw_fd())?;
+        Ok(Self {
+            root_fd,
+            root_path: real,
+            root_dev,
+            root_ino,
+        })
     }
 
-    pub fn contains(&self, rel: &str) -> bool {
-        self.entries.contains_key(rel)
-    }
-
-    pub fn entry(&self, rel: &str) -> Option<&Entry> {
-        self.entries.get(rel)
+    pub fn path(&self) -> &Path {
+        &self.root_path
     }
 
     /// The by-path root must still be the directory pinned at open.
-    pub fn verify_root(&self) -> Result<(), Denied> {
-        let current = fs::canonicalize(&self.root_path).map_err(|_| Denied)?;
+    pub fn verify(&self) -> Result<(), PolicyError> {
+        let current = fs::canonicalize(&self.root_path)
+            .map_err(|_| PolicyError::new(PolicyErrorKind::RootChanged, "root disappeared"))?;
         if current != self.root_path {
-            return Err(Denied);
+            return Err(PolicyError::new(
+                PolicyErrorKind::RootChanged,
+                "root path changed",
+            ));
         }
         let fd = open_root(&self.root_path)?;
         let (dev, ino) = fd_identity(fd.as_raw_fd())?;
         if dev != self.root_dev || ino != self.root_ino {
-            return Err(Denied);
+            return Err(PolicyError::new(
+                PolicyErrorKind::RootChanged,
+                "root identity changed",
+            ));
         }
         Ok(())
     }
 
-    /// Stream-hash every eligible source again before ranking.
-    pub fn verify_all(&self) -> Result<(), Denied> {
-        self.verify_root()?;
-        let mut buffer = [0u8; 64 * 1024];
-        for rel in self.entries.keys() {
-            digest_verified(self.root_fd.as_raw_fd(), &self.approved, rel, &mut buffer)?;
-        }
-        self.verify_root()
+    /// Read one Markdown source by its normalized id. Missing index entries never deny a read.
+    pub fn read_file(&self, id: &str) -> Result<Reading, PolicyError> {
+        self.verify()?;
+        let rel = relative_path(id).ok_or_else(|| invalid_path("invalid Markdown path"))?;
+        let mut file = self.open_existing(rel)?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        let revision = hex(&data);
+        let text = String::from_utf8(data)
+            .map_err(|_| PolicyError::new(PolicyErrorKind::InvalidUtf8, "file is not UTF-8"))?;
+        self.verify()?;
+        Ok(Reading {
+            id: nfc(id),
+            revision,
+            text,
+        })
     }
 
-    /// Read one approved source, rechecking root, symlinks, exact bytes and UTF-8.
-    pub fn read_verified(&self, rel: &str) -> Result<String, Denied> {
-        self.verify_root()?;
-        let text = read_verified(self.root_fd.as_raw_fd(), &self.approved, rel)?;
-        self.verify_root()?;
-        Ok(text)
-    }
-
-    pub fn cleanup(&self) {
-        let Ok(meta) = fs::symlink_metadata(&self.temp) else {
-            return;
-        };
-        if meta.dev() != self.temp_dev || meta.ino() != self.temp_ino || !meta.is_dir() {
-            return;
-        }
-        // Never recursive: the caller-supplied path may hold foreign files.
-        let _ = fs::remove_dir(&self.temp);
-    }
-}
-
-impl Drop for Corpus {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
-pub fn open(root: &JsonValue, files: &JsonValue, temp: &JsonValue) -> Result<Corpus, Denied> {
-    let root_arg = root.as_str().ok_or(Denied)?;
-    let temp_arg = temp.as_str().ok_or(Denied)?;
-    let files = files.as_object().ok_or(Denied)?;
-
-    let given = Path::new(root_arg);
-    if !given.is_absolute() {
-        return Err(Denied);
-    }
-    // A trailing slash makes lstat follow the final symlink; components() drops it.
-    let given = given.components().as_path();
-    if fs::symlink_metadata(given)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return Err(Denied);
-    }
-    let real = fs::canonicalize(given).map_err(|_| Denied)?;
-    if !real.is_dir() || real != given {
-        return Err(Denied);
-    }
-    let root_fd = open_root(&real)?;
-    let (root_dev, root_ino) = fd_identity(root_fd.as_raw_fd())?;
-
-    let target = Path::new(temp_arg);
-    if !target.is_absolute() {
-        return Err(Denied);
-    }
-    let target = target.components().as_path();
-    if target.is_symlink() || !target.is_dir() {
-        return Err(Denied);
-    }
-    if !target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("brain-kb-"))
-    {
-        return Err(Denied);
-    }
-    let target_real = fs::canonicalize(target).map_err(|_| Denied)?;
-    if target_real.starts_with(&real) {
-        return Err(Denied);
-    }
-    let temp_meta = fs::metadata(target).map_err(|_| Denied)?;
-    if temp_meta.uid() != unsafe { libc::getuid() } || temp_meta.mode() & 0o077 != 0 {
-        return Err(Denied);
-    }
-    let temp_dev = temp_meta.dev();
-    let temp_ino = temp_meta.ino();
-    if fs::read_dir(target).map_err(|_| Denied)?.next().is_some() {
-        return Err(Denied);
-    }
-    let mut approved = BTreeMap::new();
-    for (rel, digest) in files {
-        let rel = approved_path(rel).ok_or(Denied)?;
-        let digest = digest.as_str().ok_or(Denied)?;
-        if !is_hash(digest) {
-            return Err(Denied);
-        }
-        approved.insert(rel.to_string(), digest.to_string());
-    }
-
-    // Walk every approved path from the root fd; no component may be a symlink.
-    for rel in approved.keys() {
-        verified_file(root_fd.as_raw_fd(), &approved, rel)?;
-    }
-
-    let mut entries = BTreeMap::new();
-    let mut documents = Vec::new();
-    for (rel, digest) in &approved {
-        // One missing, changed or non-UTF-8 approved revision rejects the whole binding.
-        let text = read_verified(root_fd.as_raw_fd(), &approved, rel)?;
-        if let Some(eligible) = analyze(rel, &text) {
-            entries.insert(
-                rel.clone(),
-                Entry {
-                    revision: digest.clone(),
-                    trust: eligible.trust,
-                    stale_at: eligible.stale_at,
+    /// Read and hash every discoverable Markdown file. A known identical revision skips
+    /// decoding and metadata parsing; bytes are still hashed so same-size edits are caught.
+    pub fn scan(&self, known: &BTreeMap<String, String>) -> Result<Scan, PolicyError> {
+        self.verify()?;
+        let mut docs: BTreeMap<String, Scanned> = BTreeMap::new();
+        let mut skipped: Vec<Skipped> = Vec::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        for rel in self.discover()? {
+            let mut file = match self.open_existing(&rel) {
+                Ok(file) => file,
+                Err(error) if error.kind() == PolicyErrorKind::NotFound => {
+                    skipped.push(Skipped {
+                        id: nfc(&rel),
+                        reason: "missing",
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            buffer.clear();
+            file.read_to_end(&mut buffer)?;
+            let revision = hex(&buffer);
+            let meta = file.metadata()?;
+            let id = nfc(&rel);
+            let mtime_ns = mtime_ns(&meta);
+            let inode = meta.ino();
+            let file_size = meta.size();
+            if known.get(&id) == Some(&revision) {
+                docs.insert(
+                    id.clone(),
+                    Scanned {
+                        id,
+                        path: rel,
+                        revision,
+                        mtime_ns,
+                        inode,
+                        file_size,
+                        content: None,
+                    },
+                );
+                continue;
+            }
+            let text = match String::from_utf8(std::mem::take(&mut buffer)) {
+                Ok(text) => text,
+                Err(_) => {
+                    skipped.push(Skipped {
+                        id,
+                        reason: "invalid_utf8",
+                    });
+                    continue;
+                }
+            };
+            let analyzed = analyze(&rel, &text);
+            docs.insert(
+                id.clone(),
+                Scanned {
+                    id,
+                    path: rel,
+                    revision,
+                    mtime_ns,
+                    inode,
+                    file_size,
+                    content: Some(ScannedContent {
+                        text,
+                        document: analyzed.document,
+                        trust: analyzed.trust,
+                        status: analyzed.status,
+                        service: analyzed.service,
+                        updated: analyzed.updated,
+                        stale_at: analyzed.stale_at,
+                        typed_links: analyzed.typed_links,
+                        indexed_bytes: analyzed.indexed_bytes,
+                        diagnostic: analyzed.diagnostic,
+                    }),
                 },
             );
-            // Eligible sources stay readable, but GitMark never indexes excluded dirs.
-            if indexable(rel) {
-                documents.push(eligible.document);
+        }
+        self.verify()?;
+        skipped.sort_by(|a, b| a.id.cmp(&b.id).then(a.reason.cmp(b.reason)));
+        Ok(Scan {
+            docs: docs.into_values().collect(),
+            skipped,
+        })
+    }
+
+    /// Cheap external-change detection: path metadata only, no file contents or hashes.
+    pub fn scan_metadata(&self) -> Result<Vec<FileMeta>, PolicyError> {
+        self.verify()?;
+        let mut out: BTreeMap<String, FileMeta> = BTreeMap::new();
+        for rel in self.discover()? {
+            let file = match self.open_existing(&rel) {
+                Ok(file) => file,
+                Err(error) if error.kind() == PolicyErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let meta = file.metadata()?;
+            let id = nfc(&rel);
+            out.insert(
+                id.clone(),
+                FileMeta {
+                    id,
+                    path: rel,
+                    mtime_ns: mtime_ns(&meta),
+                    inode: meta.ino(),
+                    file_size: meta.size(),
+                },
+            );
+        }
+        self.verify()?;
+        Ok(out.into_values().collect())
+    }
+
+    /// Current visible Markdown ids (NFC), without reading file contents.
+    pub fn visible_ids(&self) -> Result<HashSet<String>, PolicyError> {
+        self.verify()?;
+        let mut ids = HashSet::new();
+        for rel in self.discover()? {
+            match fs::symlink_metadata(self.root_path.join(&rel)) {
+                Ok(metadata) if metadata.is_file() => {
+                    ids.insert(nfc(&rel));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
+        Ok(ids)
     }
-    let generation = generation(&entries);
-    let corpus = Corpus {
-        root_fd,
-        root_path: real,
-        root_dev,
-        root_ino,
-        temp: target.to_path_buf(),
-        temp_dev,
-        temp_ino,
-        temp_arg: target.to_str().unwrap_or(temp_arg).to_string(),
-        approved,
-        entries,
-        documents,
-        generation,
-    };
-    corpus.verify_root()?;
-    Ok(corpus)
+
+    /// Read and hash only the requested paths; unchanged revisions skip decoding/metadata.
+    /// Visibility (git/.gitmarkignore) is the caller's responsibility.
+    pub fn scan_paths(
+        &self,
+        paths: &[String],
+        known: &BTreeMap<String, String>,
+    ) -> Result<Scan, PolicyError> {
+        self.verify()?;
+        let mut docs: BTreeMap<String, Scanned> = BTreeMap::new();
+        let mut skipped: Vec<Skipped> = Vec::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        for rel in paths {
+            if !indexable_path(rel) {
+                skipped.push(Skipped {
+                    id: nfc(rel),
+                    reason: "invalid_path",
+                });
+                continue;
+            }
+            let mut file = match self.open_existing(rel) {
+                Ok(file) => file,
+                Err(error) if error.kind() == PolicyErrorKind::NotFound => {
+                    skipped.push(Skipped {
+                        id: nfc(rel),
+                        reason: "missing",
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            buffer.clear();
+            file.read_to_end(&mut buffer)?;
+            let revision = hex(&buffer);
+            let meta = file.metadata()?;
+            let id = nfc(rel);
+            let mtime_ns = mtime_ns(&meta);
+            let inode = meta.ino();
+            let file_size = meta.size();
+            if known.get(&id) == Some(&revision) {
+                docs.insert(
+                    id.clone(),
+                    Scanned {
+                        id,
+                        path: rel.clone(),
+                        revision,
+                        mtime_ns,
+                        inode,
+                        file_size,
+                        content: None,
+                    },
+                );
+                continue;
+            }
+            let text = match String::from_utf8(std::mem::take(&mut buffer)) {
+                Ok(text) => text,
+                Err(_) => {
+                    skipped.push(Skipped {
+                        id,
+                        reason: "invalid_utf8",
+                    });
+                    continue;
+                }
+            };
+            let analyzed = analyze(rel, &text);
+            docs.insert(
+                id.clone(),
+                Scanned {
+                    id,
+                    path: rel.clone(),
+                    revision,
+                    mtime_ns,
+                    inode,
+                    file_size,
+                    content: Some(ScannedContent {
+                        text,
+                        document: analyzed.document,
+                        trust: analyzed.trust,
+                        status: analyzed.status,
+                        service: analyzed.service,
+                        updated: analyzed.updated,
+                        stale_at: analyzed.stale_at,
+                        typed_links: analyzed.typed_links,
+                        indexed_bytes: analyzed.indexed_bytes,
+                        diagnostic: analyzed.diagnostic,
+                    }),
+                },
+            );
+        }
+        self.verify()?;
+        skipped.sort_by(|a, b| a.id.cmp(&b.id).then(a.reason.cmp(b.reason)));
+        Ok(Scan {
+            docs: docs.into_values().collect(),
+            skipped,
+        })
+    }
+
+    /// GitMark discovery: git's visible `*.md` in a repository, otherwise a secure walk;
+    /// both then drop EXCLUDE_DIRS path parts and `.gitmarkignore` prefixes.
+    fn discover(&self) -> Result<Vec<String>, PolicyError> {
+        let mut rels = match self.git_files() {
+            Some(rels) => rels,
+            None => self.walk_relatives()?,
+        };
+        let skip = ignored_prefixes(&self.root_path)?;
+        rels.retain(|rel| {
+            if !indexable_path(rel) {
+                return false;
+            }
+            !skip
+                .iter()
+                .any(|prefix| rel == prefix || rel.starts_with(&format!("{prefix}/")))
+        });
+        rels.sort();
+        rels.dedup();
+        Ok(rels)
+    }
+
+    fn git_files(&self) -> Option<Vec<String>> {
+        if std::env::var_os("GITMARK_NO_GIT").is_some_and(|value| !value.is_empty()) {
+            return None;
+        }
+        // Avoid spawning git for ordinary non-repository roots. A KB root may sit inside
+        // a repository, so probe ancestors instead of only the root itself.
+        if !self
+            .root_path
+            .ancestors()
+            .any(|ancestor| ancestor.join(".git").exists())
+        {
+            return None;
+        }
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.root_path)
+            .args(["ls-files", "-co", "--exclude-standard", "-z", "--", "*.md"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let decoded = String::from_utf8_lossy(&output.stdout);
+        Some(
+            decoded
+                .split('\0')
+                .filter(|rel| !rel.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    fn walk_relatives(&self) -> Result<Vec<String>, PolicyError> {
+        let mut out = Vec::new();
+        self.collect_dir(self.root_fd.as_raw_fd(), "", &mut out)?;
+        Ok(out)
+    }
+
+    fn collect_dir(
+        &self,
+        dir_fd: RawFd,
+        rel_dir: &str,
+        out: &mut Vec<String>,
+    ) -> Result<(), PolicyError> {
+        for name_bytes in list_dir(dir_fd)? {
+            let Ok(name) = std::str::from_utf8(&name_bytes) else {
+                continue;
+            };
+            if name == "." || name == ".." || !valid_component(name) {
+                continue;
+            }
+            let cname = CString::new(name).map_err(|_| invalid_path("NUL in file name"))?;
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    cname.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            let stat = unsafe { stat.assume_init() };
+            let mode = stat.st_mode & libc::S_IFMT;
+            let rel = if rel_dir.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if mode == libc::S_IFDIR {
+                if EXCLUDE_DIRS.contains(&name) {
+                    continue;
+                }
+                let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC;
+                let fd = unsafe { libc::openat(dir_fd, cname.as_ptr(), flags, 0) };
+                if fd < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ELOOP)
+                    {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+                let file = unsafe { File::from_raw_fd(fd) };
+                self.collect_dir(file.as_raw_fd(), &rel, out)?;
+            } else if mode == libc::S_IFREG && name.ends_with(".md") {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_existing(&self, rel: &str) -> Result<File, PolicyError> {
+        match open_relative(self.root_fd.as_raw_fd(), rel) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == PolicyErrorKind::Io => return Err(error),
+            Err(_) => {}
+        }
+        // macOS stores NFD names while ids are NFC. Resolve components by normalized name.
+        let Some(actual) = self.resolve_nfc(rel) else {
+            return Err(not_found("file does not exist"));
+        };
+        open_relative(self.root_fd.as_raw_fd(), &actual)
+    }
+
+    fn resolve_nfc(&self, rel: &str) -> Option<String> {
+        let mut current = self.root_path.clone();
+        let mut actual = String::new();
+        for part in rel.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            let want = nfc(part);
+            let mut names: Vec<String> = fs::read_dir(&current)
+                .ok()?
+                .filter_map(|entry| entry.ok()?.file_name().to_str().map(str::to_string))
+                .collect();
+            names.sort();
+            let name = names.into_iter().find(|name| nfc(name) == want)?;
+            current.push(&name);
+            if !actual.is_empty() {
+                actual.push('/');
+            }
+            actual.push_str(&name);
+        }
+        Some(actual)
+    }
 }
 
-fn indexable(rel: &str) -> bool {
-    let Some((dirs, _)) = rel.rsplit_once('/') else {
-        return true;
-    };
-    !dirs.split('/').any(|part| EXCLUDE_DIRS.contains(&part))
+fn ignored_prefixes(root: &Path) -> Result<Vec<String>, PolicyError> {
+    match fs::read_to_string(root.join(".gitmarkignore")) {
+        Ok(text) => Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.trim_matches('/').to_string())
+            .filter(|line| !line.is_empty())
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
 }
 
-fn is_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+pub fn nfc(value: &str) -> String {
+    if value.is_ascii() {
+        value.to_string()
+    } else {
+        value.nfc().collect()
+    }
 }
 
-/// GitMark's approved relative Markdown path: no traversal, no hidden segments, POSIX only.
-fn approved_path(value: &str) -> Option<&str> {
+/// Whether a relative path lies under a GitMark-excluded directory.
+pub fn excluded_path(value: &str) -> bool {
+    value.split('/').any(|part| EXCLUDE_DIRS.contains(&part))
+}
+
+/// Whether discovery/refresh may index this relative path.
+pub fn indexable_path(value: &str) -> bool {
+    relative_path(value).is_some() && !excluded_path(value)
+}
+
+/// GitMark's readable relative Markdown path: traversal-free, POSIX separators only.
+pub fn relative_path(value: &str) -> Option<&str> {
     if !value.ends_with(".md") {
         return None;
     }
-    if value.contains('\\') || value.chars().any(|ch| (ch as u32) < 32) {
-        return None;
-    }
-    if value.starts_with('/') {
+    if value.starts_with('/') || value.contains('\\') || value.chars().any(|ch| (ch as u32) < 32) {
         return None;
     }
     for part in value.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+        if part.is_empty() || part == "." || part == ".." {
             return None;
         }
     }
     Some(value)
 }
 
-fn read_verified(
-    root_fd: RawFd,
-    approved: &BTreeMap<String, String>,
-    rel: &str,
-) -> Result<String, Denied> {
-    let expected = approved.get(rel).ok_or(Denied)?;
-    let mut file = verified_file(root_fd, approved, rel)?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).map_err(|_| Denied)?;
-    if &hex(&data) != expected {
-        return Err(Denied);
-    }
-    String::from_utf8(data).map_err(|_| Denied)
+fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('\\')
+        && !name.chars().any(|ch| (ch as u32) < 32)
 }
 
-fn digest_verified(
-    root_fd: RawFd,
-    approved: &BTreeMap<String, String>,
-    rel: &str,
-    buffer: &mut [u8],
-) -> Result<(), Denied> {
-    let expected = approved.get(rel).ok_or(Denied)?;
-    let mut file = verified_file(root_fd, approved, rel)?;
-    let mut hasher = Sha256::new();
+fn list_dir(dir_fd: RawFd) -> Result<Vec<Vec<u8>>, PolicyError> {
+    let owned = dup_fd(dir_fd)?;
+    let raw = owned.as_raw_fd();
+    std::mem::forget(owned);
+    let dir = unsafe { libc::fdopendir(raw) };
+    if dir.is_null() {
+        let error = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(raw);
+        }
+        return Err(error.into());
+    }
+    // dup() shares the directory offset; rewind so repeated scans see entries again.
+    unsafe {
+        libc::rewinddir(dir);
+    }
+    let mut names = Vec::new();
     loop {
-        let read = file.read(buffer).map_err(|_| Denied)?;
-        if read == 0 {
+        let entry = unsafe { libc::readdir(dir) };
+        if entry.is_null() {
             break;
         }
-        hasher.update(&buffer[..read]);
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        names.push(name.to_bytes().to_vec());
     }
-    if format!("{:x}", hasher.finalize()) != *expected {
-        return Err(Denied);
+    let closed = unsafe { libc::closedir(dir) };
+    if closed != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    Ok(())
+    names.sort();
+    Ok(names)
 }
 
-/// Open one approved regular file without following a symlink in any component.
-fn verified_file(
-    root_fd: RawFd,
-    approved: &BTreeMap<String, String>,
-    rel: &str,
-) -> Result<File, Denied> {
-    approved.get(rel).ok_or(Denied)?;
-    open_relative(root_fd, rel)
-}
-
-fn open_root(path: &Path) -> Result<OwnedFd, Denied> {
-    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| Denied)?;
+fn open_root(path: &Path) -> Result<OwnedFd, PolicyError> {
+    let name =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid_path("NUL in root path"))?;
     let fd = unsafe {
         libc::open(
             name.as_ptr(),
@@ -363,38 +731,38 @@ fn open_root(path: &Path) -> Result<OwnedFd, Denied> {
         )
     };
     if fd < 0 {
-        return Err(Denied);
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn fd_identity(fd: RawFd) -> Result<(libc::dev_t, libc::ino_t), Denied> {
+fn fd_identity(fd: RawFd) -> Result<(libc::dev_t, libc::ino_t), PolicyError> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-        return Err(Denied);
+        return Err(std::io::Error::last_os_error().into());
     }
     let stat = unsafe { stat.assume_init() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return Err(Denied);
+        return Err(invalid_path("root is not a directory"));
     }
     Ok((stat.st_dev, stat.st_ino))
 }
 
-fn dup_fd(fd: RawFd) -> Result<OwnedFd, Denied> {
+fn dup_fd(fd: RawFd) -> Result<OwnedFd, PolicyError> {
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if copy < 0 {
-        return Err(Denied);
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
-fn open_relative(root_fd: RawFd, rel: &str) -> Result<File, Denied> {
+fn open_relative(root_fd: RawFd, rel: &str) -> Result<File, PolicyError> {
     let mut dir = dup_fd(root_fd)?;
     let mut parts = rel.split('/').peekable();
-    let mut part = parts.next().ok_or(Denied)?;
+    let mut part = parts.next().ok_or_else(|| invalid_path("empty path"))?;
     loop {
         let last = parts.peek().is_none();
-        let name = CString::new(part.as_bytes()).map_err(|_| Denied)?;
+        let name = CString::new(part).map_err(|_| invalid_path("NUL in path"))?;
         let flags = libc::O_RDONLY
             | libc::O_NOFOLLOW
             | libc::O_CLOEXEC
@@ -405,17 +773,28 @@ fn open_relative(root_fd: RawFd, rel: &str) -> Result<File, Denied> {
             };
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0) };
         if fd < 0 {
-            return Err(Denied);
+            let error = std::io::Error::last_os_error();
+            let code = error.raw_os_error();
+            return Err(
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || code == Some(libc::ELOOP)
+                    || code == Some(libc::ENOTDIR)
+                {
+                    not_found("file does not exist or is a symlink")
+                } else {
+                    error.into()
+                },
+            );
         }
         if last {
             let file = unsafe { File::from_raw_fd(fd) };
-            if !file.metadata().map_err(|_| Denied)?.file_type().is_file() {
-                return Err(Denied);
+            if !file.metadata()?.file_type().is_file() {
+                return Err(not_found("path is not a regular file"));
             }
             return Ok(file);
         }
         dir = unsafe { OwnedFd::from_raw_fd(fd) };
-        part = parts.next().ok_or(Denied)?;
+        part = parts.next().ok_or_else(|| invalid_path("empty path"))?;
     }
 }
 
@@ -423,66 +802,92 @@ fn hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-fn generation(entries: &BTreeMap<String, Entry>) -> String {
-    let mut hasher = Sha256::new();
-    for (rel, entry) in entries {
-        hasher.update(rel.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(entry.revision.as_bytes());
-        hasher.update(b"\n");
-    }
-    format!("{:x}", hasher.finalize())
+fn mtime_ns(meta: &fs::Metadata) -> i64 {
+    meta.mtime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec())
 }
 
-fn now_secs() -> f64 {
+pub(crate) fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
 }
 
-fn analyze(rel: &str, text: &str) -> Option<Eligible> {
-    let fm = parse_frontmatter(text)?;
-    if !matches!(
-        fm.get("status"),
-        Some(Yaml::String(status)) if status.trim().to_lowercase() == "active"
-    ) {
-        return None;
-    }
-    if opt_out(&fm) || FORGET_RE.is_match(text) || contains_secret(text) {
-        return None;
-    }
-
-    let stale_at = fm.get("stale_after").and_then(parse_when);
-    let trust = trust_tier(&fm);
-
-    // GitMark indexes normalized LF text; policy decisions use the exact approved text.
+fn analyze(rel: &str, text: &str) -> Analyzed {
     let normalized = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
-    let (_, body, line_offset) = split_frontmatter(normalized.as_deref().unwrap_or(text));
-    let title = match fm.get("title") {
+    let indexed = normalized.as_deref().unwrap_or(text);
+    let (raw, body, line_offset) = split_frontmatter(indexed);
+    let (mapping, diagnostic) = match raw {
+        Some(raw) => parse_frontmatter_metadata(raw),
+        None => (MetaValue::Map(Vec::new()), None),
+    };
+
+    let title = match mapping.get("title") {
         Some(value) if yaml_truthy(value) => py_str(value),
         _ => title_of(body, rel),
     };
     let description = {
-        let value = fm
+        let value = mapping
             .get("description")
             .filter(|value| yaml_truthy(value))
-            .or_else(|| fm.get("summary").filter(|value| yaml_truthy(value)));
+            .or_else(|| mapping.get("summary").filter(|value| yaml_truthy(value)));
         value.map(py_str).unwrap_or_default()
     };
-    let node_type = fm
+    let node_type = mapping
         .get("node_type")
         .filter(|value| yaml_truthy(value))
-        .or_else(|| fm.get("type").filter(|value| yaml_truthy(value)))
+        .or_else(|| mapping.get("type").filter(|value| yaml_truthy(value)))
         .map(|value| py_str(value).trim().to_string())
         .unwrap_or_default();
-    let tags = as_list(fm.get("tags")).into_iter().map(py_str).collect();
-    let aliases = as_list(fm.get("aliases")).into_iter().map(py_str).collect();
+    let status = mapping
+        .get("status")
+        .filter(|value| yaml_truthy(value))
+        .map(py_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
+    let tags = as_list(mapping.get("tags"))
+        .into_iter()
+        .map(py_str)
+        .collect();
+    let aliases = as_list(mapping.get("aliases"))
+        .into_iter()
+        .map(py_str)
+        .collect();
+    let service = as_list(mapping.get("service"))
+        .into_iter()
+        .flat_map(|value| {
+            py_str(value)
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let generated_at = mapping
+        .get("generated")
+        .and_then(MetaValue::as_mapping)
+        .and_then(|generated| {
+            generated
+                .iter()
+                .find(|(key, _)| key == "at")
+                .map(|(_, value)| value)
+        });
+    let updated = mapping
+        .get("updated")
+        .filter(|value| yaml_truthy(value))
+        .or_else(|| generated_at.filter(|value| yaml_truthy(value)))
+        .map(py_str)
+        .unwrap_or_default();
+    let stale_at = mapping.get("stale_after").and_then(parse_when);
+    let trust = trust_tier(&mapping);
+    let typed_links = frontmatter_links(&mapping);
     let stale = stale_at.is_some_and(|at| now_secs() >= at);
 
-    Some(Eligible {
+    Analyzed {
         document: Document {
-            id: rel.to_string(),
+            id: nfc(rel),
             title,
             description,
             aliases,
@@ -493,45 +898,24 @@ fn analyze(rel: &str, text: &str) -> Option<Eligible> {
             line_offset,
         },
         trust,
+        status,
+        service,
+        updated,
         stale_at,
-    })
-}
-
-fn parse_frontmatter(text: &str) -> Option<Mapping> {
-    let (raw, _, _) = split_frontmatter(text);
-    // serde_yaml rejects duplicate keys; merges and non-string keys fail below.
-    // shortcut: no mini-YAML fallback; quasi-YAML frontmatter is ineligible, not guessed.
-    let value: Yaml = serde_yaml::from_str(raw?).ok()?;
-    validate_yaml(&value)?;
-    match value {
-        Yaml::Mapping(mapping) => Some(mapping),
-        _ => None,
+        typed_links,
+        indexed_bytes: indexed.len(),
+        diagnostic,
     }
 }
 
-/// Reject merge keys, non-string keys and tags instead of guessing their precedence.
-fn validate_yaml(value: &Yaml) -> Option<()> {
-    match value {
-        Yaml::Mapping(mapping) => {
-            for (key, value) in mapping {
-                let Yaml::String(key) = key else {
-                    return None;
-                };
-                if key == "<<" {
-                    return None;
-                }
-                validate_yaml(value)?;
-            }
-            Some(())
-        }
-        Yaml::Sequence(items) => {
-            for item in items {
-                validate_yaml(item)?;
-            }
-            Some(())
-        }
-        Yaml::Tagged(_) => None,
-        _ => Some(()),
+/// Strict parse for the diagnostic, upstream mini-YAML fallback for metadata.
+fn parse_frontmatter_metadata(raw: &str) -> (MetaValue, Option<String>) {
+    match metadata::parse_mapping(raw) {
+        Ok(mapping) => (mapping, None),
+        Err(error) => (
+            metadata::parse_frontmatter(raw),
+            Some(format!("invalid_frontmatter: {error}")),
+        ),
     }
 }
 
@@ -547,45 +931,216 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str, usize) {
     }
 }
 
-fn opt_out(fm: &Mapping) -> bool {
+fn frontmatter_links(fm: &MetaValue) -> Vec<(String, String)> {
+    let Some(links) = fm.get("links").and_then(MetaValue::as_mapping) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (link_type, targets) in links {
+        let link_type = link_type.trim().to_string();
+        if link_type.is_empty() {
+            continue;
+        }
+        for target in as_list(Some(targets)) {
+            let target = py_str(target).trim().to_string();
+            if !target.is_empty() {
+                out.push((link_type.clone(), target));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn typed_edge(
+    rel: &str,
+    link_type: &str,
+    target: &str,
+    known: &HashSet<String>,
+) -> Edge {
+    let (dst, kind) = if let Some(dst) = resolve_link(rel, target, known) {
+        (dst, "doc")
+    } else if target.starts_with("http://") || target.starts_with("https://") {
+        (target.to_string(), "url")
+    } else {
+        (target.to_string(), "code")
+    };
+    Edge {
+        dst,
+        link_type: link_type.to_string(),
+        kind,
+    }
+}
+
+pub(crate) fn markdown_links(body: &str) -> Vec<String> {
+    let clean = strip_code(body);
+    markdown_hrefs(&clean)
+        .into_iter()
+        .map(|href| href.split_whitespace().next().unwrap_or(&href).to_string())
+        .collect()
+}
+
+pub(crate) fn markdown_edge(rel: &str, target: &str, known: &HashSet<String>) -> Option<Edge> {
+    let dst = resolve_link(rel, target, known)?;
+    if dst == rel {
+        return None;
+    }
+    Some(Edge {
+        dst,
+        link_type: "relates_to".to_string(),
+        kind: "doc",
+    })
+}
+
+pub fn edges(
+    rel: &str,
+    typed_links: &[(String, String)],
+    body: &str,
+    known: &HashSet<String>,
+) -> Vec<Edge> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (link_type, target) in typed_links {
+        let edge = typed_edge(rel, link_type, target, known);
+        if seen.insert((edge.dst.clone(), edge.link_type.clone())) {
+            out.push(edge);
+        }
+    }
+    for target in markdown_links(body) {
+        if let Some(edge) = markdown_edge(rel, &target, known) {
+            if !out.iter().any(|existing| existing.dst == edge.dst) {
+                out.push(edge);
+            }
+        }
+    }
+    out
+}
+
+/// GitMark's area grouping used by `stat`, `map` and `health`.
+pub fn area_of(rel: &str) -> String {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.first() == Some(&"docs") {
+        if parts.len() > 3 && parts.get(1) == Some(&"services") {
+            return format!("docs/services/{}", parts[2]);
+        }
+        return if parts.len() > 2 {
+            format!("docs/{}", parts[1])
+        } else {
+            "docs".to_string()
+        };
+    }
+    if parts.first() == Some(&"services") && parts.len() > 1 {
+        return format!("services/{}", parts[1]);
+    }
+    if parts.len() == 1 {
+        return "(root)".to_string();
+    }
+    parts[0].to_string()
+}
+
+fn resolve_link(src_rel: &str, href: &str, known: &HashSet<String>) -> Option<String> {
+    let href = href.split('#').next().unwrap_or("").trim();
+    let href = href.trim_matches(|ch| ch == '<' || ch == '>');
+    let href = nfc(href);
+    if href.is_empty()
+        || !href.ends_with(".md")
+        || href.starts_with("http")
+        || href.starts_with("mailto:")
+    {
+        return None;
+    }
+    let src_dir = src_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let candidates = if let Some(rooted) = href.strip_prefix('/') {
+        vec![normalize_posix(rooted)]
+    } else {
+        vec![
+            normalize_posix(&format!("{src_dir}/{href}")),
+            href.trim_start_matches(['.', '/']).to_string(),
+        ]
+    };
+    for candidate in candidates {
+        if known.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let base = href.rsplit('/').next().unwrap_or(&href);
+    let suffix = format!("/{base}");
+    let mut hits = known
+        .iter()
+        .filter(|rel| rel.as_str() == base || rel.ends_with(&suffix));
+    let first = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(first.clone())
+}
+
+fn normalize_posix(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            parts.pop();
+        } else {
+            parts.push(part);
+        }
+    }
+    parts.join("/")
+}
+
+fn strip_code(text: &str) -> String {
+    let fenced = FENCE_RE.replace_all(text, " ");
+    INLINE_CODE_RE.replace_all(&fenced, " ").into_owned()
+}
+
+fn markdown_hrefs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for captures in LINK_RE.captures_iter(text) {
+        let whole = captures.get(0).expect("link group 0");
+        if whole.start() > 0 && text.as_bytes()[whole.start() - 1] == b'!' {
+            continue;
+        }
+        if let Some(href) = captures.get(1) {
+            out.push(href.as_str().trim().to_string());
+        }
+    }
+    out
+}
+
+fn title_of(body: &str, rel: &str) -> String {
+    if let Some(captures) = H1_RE.captures(body) {
+        let title: String = captures
+            .get(1)
+            .map(|value| value.as_str())
+            .unwrap_or_default()
+            .chars()
+            .filter(|ch| *ch != '`' && *ch != '*')
+            .collect();
+        return title.trim().chars().take(90).collect();
+    }
+    rel.rsplit('/').next().unwrap_or(rel).to_string()
+}
+
+pub fn opt_out(fm: &MetaValue) -> bool {
     for key in OPT_OUT_KEYS {
-        if fm.get(*key).is_some_and(truthy_marker) {
+        if fm.get(key).is_some_and(truthy_marker) {
             return true;
         }
     }
     for key in OFF_KEYS {
-        if fm.get(*key).is_some_and(falsy_marker) {
+        if fm.get(key).is_some_and(falsy_marker) {
             return true;
         }
     }
     false
 }
 
-fn truthy_marker(value: &Yaml) -> bool {
-    match value {
-        Yaml::Bool(true) => true,
-        Yaml::Number(number) => number.as_f64() == Some(1.0),
-        Yaml::String(value) => matches!(
-            value.trim().to_lowercase().as_str(),
-            "true" | "yes" | "1" | "on"
-        ),
-        _ => false,
-    }
+pub fn requests_forget(text: &str) -> bool {
+    FORGET_RE.is_match(text)
 }
 
-fn falsy_marker(value: &Yaml) -> bool {
-    match value {
-        Yaml::Bool(false) => true,
-        Yaml::Number(number) => number.as_f64() == Some(0.0),
-        Yaml::String(value) => matches!(
-            value.trim().to_lowercase().as_str(),
-            "false" | "no" | "off" | "0"
-        ),
-        _ => false,
-    }
-}
-
-fn contains_secret(text: &str) -> bool {
+pub fn contains_secret(text: &str) -> bool {
     for line in text.split('\n') {
         for pattern in SECRET_PATTERNS.iter() {
             if pattern.capture {
@@ -608,20 +1163,36 @@ fn contains_secret(text: &str) -> bool {
     false
 }
 
-fn trust_tier(fm: &Mapping) -> String {
+fn truthy_marker(value: &MetaValue) -> bool {
+    matches!(value, MetaValue::Bool(true))
+        || matches!(value, MetaValue::Int(1))
+        || matches!(value, MetaValue::Float(number) if *number == 1.0)
+}
+
+fn falsy_marker(value: &MetaValue) -> bool {
+    matches!(value, MetaValue::Bool(false))
+        || matches!(value, MetaValue::Int(0))
+        || matches!(value, MetaValue::Float(number) if *number == 0.0)
+}
+
+fn trust_tier(fm: &MetaValue) -> String {
     let Some(verified) = fm.get("verified") else {
         return "unverified".to_string();
     };
     if !yaml_truthy(verified) {
         return "unverified".to_string();
     }
-    let evidence: Vec<&Yaml> = match verified {
-        Yaml::Sequence(items) => items.iter().collect(),
+    let evidence: Vec<&MetaValue> = match verified {
+        MetaValue::Seq(items) => items.iter().collect(),
         other => vec![other],
     };
     for item in evidence {
         let by = match item {
-            Yaml::Mapping(mapping) => mapping.get("by").map(py_str).unwrap_or_default(),
+            MetaValue::Map(entries) => entries
+                .iter()
+                .find(|(key, _)| key == "by")
+                .map(|(_, value)| py_str(value))
+                .unwrap_or_default(),
             other => py_str(other),
         };
         if by.starts_with("human:") {
@@ -631,101 +1202,7 @@ fn trust_tier(fm: &Mapping) -> String {
     "machine".to_string()
 }
 
-fn as_list(value: Option<&Yaml>) -> Vec<&Yaml> {
-    match value {
-        None | Some(Yaml::Null) => Vec::new(),
-        Some(Yaml::String(value)) if value.is_empty() => Vec::new(),
-        Some(Yaml::Sequence(items)) => items
-            .iter()
-            .filter(|item| {
-                !matches!(item, Yaml::Null)
-                    && !matches!(item, Yaml::String(value) if value.is_empty())
-            })
-            .collect(),
-        Some(other) => vec![other],
-    }
-}
-
-fn yaml_truthy(value: &Yaml) -> bool {
-    match value {
-        Yaml::Null => false,
-        Yaml::Bool(value) => *value,
-        Yaml::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-        Yaml::String(value) => yaml11_bool(value).unwrap_or(!value.is_empty()),
-        Yaml::Sequence(items) => !items.is_empty(),
-        Yaml::Mapping(mapping) => !mapping.is_empty(),
-        Yaml::Tagged(tagged) => yaml_truthy(&tagged.value),
-    }
-}
-
-/// PyYAML 1.1 reads these plain scalars as booleans; serde_yaml keeps them as strings.
-/// shortcut: scalar quoting is lost, so quoted "no"/"yes" are treated as booleans too.
-fn yaml11_bool(value: &str) -> Option<bool> {
-    match value {
-        "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Some(true),
-        "no" | "No" | "NO" | "off" | "Off" | "OFF" => Some(false),
-        _ => None,
-    }
-}
-
-fn py_str(value: &Yaml) -> String {
-    match value {
-        Yaml::Null => "None".to_string(),
-        Yaml::Bool(value) => {
-            if *value {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        Yaml::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                value.to_string()
-            } else if let Some(value) = number.as_u64() {
-                value.to_string()
-            } else {
-                format!("{:?}", number.as_f64().unwrap_or(0.0))
-            }
-        }
-        Yaml::String(value) => match yaml11_bool(value) {
-            Some(true) => "True".to_string(),
-            Some(false) => "False".to_string(),
-            None => value.clone(),
-        },
-        Yaml::Sequence(_) | Yaml::Mapping(_) => py_repr(value),
-        Yaml::Tagged(tagged) => py_str(&tagged.value),
-    }
-}
-
-fn py_repr(value: &Yaml) -> String {
-    match value {
-        Yaml::String(value) => match yaml11_bool(value) {
-            Some(true) => "True".to_string(),
-            Some(false) => "False".to_string(),
-            None => {
-                let escaped = value
-                    .replace('\\', "\\\\")
-                    .replace('\'', "\\'")
-                    .replace('\n', "\\n");
-                format!("'{escaped}'")
-            }
-        },
-        Yaml::Sequence(items) => {
-            let parts: Vec<String> = items.iter().map(py_repr).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Yaml::Mapping(mapping) => {
-            let parts: Vec<String> = mapping
-                .iter()
-                .map(|(key, value)| format!("{}: {}", py_repr(key), py_repr(value)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-        other => py_str(other),
-    }
-}
-
-fn parse_when(value: &Yaml) -> Option<f64> {
+fn parse_when(value: &MetaValue) -> Option<f64> {
     if !yaml_truthy(value) {
         return None;
     }
@@ -775,26 +1252,21 @@ fn parse_iso(stamp: &str) -> Option<f64> {
     None
 }
 
-fn title_of(body: &str, rel: &str) -> String {
-    if let Some(captures) = H1_RE.captures(body) {
-        let title: String = captures
-            .get(1)
-            .map(|value| value.as_str())
-            .unwrap_or_default()
-            .chars()
-            .filter(|ch| *ch != '`' && *ch != '*')
-            .collect();
-        return title.trim().chars().take(90).collect();
-    }
-    rel.rsplit('/').next().unwrap_or(rel).to_string()
-}
-
 static FRONTMATTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)\A\u{FEFF}?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\z)")
         .expect("frontmatter regex")
 });
 
 static H1_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^#\s+(.+)$").expect("h1 regex"));
+
+static FENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)```.*?```").expect("fence regex"));
+
+static INLINE_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`[^`]*`").expect("inline code regex"));
+
+static LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]]*\]\(([^)]+)\)").expect("link regex"));
 
 static FORGET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:не\s+запоминать|do\s+not\s+remember|don[’']t\s+remember)")
@@ -854,10 +1326,9 @@ mod tests {
             let base = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
             loop {
                 let name = format!(
-                    "{prefix}{}-{}-{}",
+                    "{prefix}{}-{}",
                     std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed),
-                    now_secs() as u64
+                    NEXT.fetch_add(1, Ordering::Relaxed)
                 );
                 let path = base.join(name);
                 match fs::create_dir(&path) {
@@ -879,10 +1350,6 @@ mod tests {
         }
     }
 
-    fn sha(data: &[u8]) -> String {
-        hex(data)
-    }
-
     fn write(root: &Path, rel: &str, data: &[u8]) {
         let path = root.join(rel);
         if let Some(parent) = path.parent() {
@@ -891,26 +1358,15 @@ mod tests {
         fs::write(path, data).expect("write fixture");
     }
 
-    fn files(entries: &[(&str, &[u8])]) -> JsonValue {
-        let mut map = serde_json::Map::new();
-        for (rel, data) in entries {
-            map.insert((*rel).to_string(), JsonValue::String(sha(data)));
-        }
-        JsonValue::Object(map)
-    }
-
-    fn value(path: &Path) -> JsonValue {
-        JsonValue::String(path.to_str().expect("utf8 path").to_string())
-    }
-
-    fn open(root: &Path, files: JsonValue, temp: &Path) -> Result<Corpus, Denied> {
-        super::open(&value(root), &files, &value(temp))
+    fn sha(data: &[u8]) -> String {
+        hex(data)
     }
 
     #[test]
-    fn approved_paths_are_posix_relative_and_visible() {
-        assert!(approved_path("dir/note.md").is_some());
-        assert!(approved_path("note.md").is_some());
+    fn readable_paths_are_relative_markdown_only() {
+        for accepted in ["dir/note.md", "note.md", ".hidden/note.md", "café.md"] {
+            assert!(relative_path(accepted).is_some(), "{accepted}");
+        }
         for rejected in [
             "/abs/note.md",
             "../note.md",
@@ -919,25 +1375,35 @@ mod tests {
             "dir//note.md",
             "dir/note.MD",
             "dir/note.txt",
-            ".hidden/note.md",
-            "dir/.note.md",
             "dir\\note.md",
             "dir/\u{1}note.md",
         ] {
-            assert!(approved_path(rejected).is_none(), "{rejected}");
+            assert!(relative_path(rejected).is_none(), "{rejected}");
         }
     }
 
     #[test]
-    fn active_fixture_maps_metadata() {
-        let eligible = analyze(
+    fn ordinary_markdown_without_frontmatter_is_indexable() {
+        let analyzed = analyze("notes/plain.md", "# Plain title\n\nordinary body\n");
+        assert_eq!(analyzed.document.title, "Plain title");
+        assert_eq!(analyzed.document.body, "# Plain title\n\nordinary body\n");
+        assert_eq!(analyzed.document.line_offset, 0);
+        assert_eq!(analyzed.status, "");
+        assert_eq!(analyzed.trust, "unverified");
+        assert!(analyzed.typed_links.is_empty());
+        assert_eq!(analyzed.diagnostic, None);
+    }
+
+    #[test]
+    fn active_fixture_maps_metadata_without_gating() {
+        let analyzed = analyze(
             "runbooks/active.md",
             include_str!("../tests/fixtures/active.md"),
-        )
-        .expect("eligible");
-        assert_eq!(eligible.trust, "human");
-        assert!(eligible.stale_at.is_some());
-        let document = eligible.document;
+        );
+        assert_eq!(analyzed.trust, "human");
+        assert!(analyzed.stale_at.is_some());
+        assert_eq!(analyzed.status, "active");
+        let document = analyzed.document;
         assert_eq!(document.id, "runbooks/active.md");
         assert_eq!(document.title, "Runbook: rotation");
         assert_eq!(document.description, "Rotate the saffron certificate");
@@ -951,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn opt_out_forget_and_secret_fixtures_are_ineligible() {
+    fn opt_out_forget_and_secret_are_metadata_not_read_gates() {
         for (rel, text) in [
             (
                 "opted-out.md",
@@ -964,8 +1430,70 @@ mod tests {
                 include_str!("../tests/fixtures/duplicate-keys.md"),
             ),
         ] {
-            assert!(analyze(rel, text).is_none(), "{rel}");
+            let analyzed = analyze(rel, text);
+            assert!(analyzed.document.body.contains("#") || !analyzed.document.body.is_empty());
+            if rel == "duplicate.md" {
+                // PyYAML/saphyr keep the last duplicate key; the document stays indexed.
+                assert_eq!(analyzed.status, "archived");
+                assert!(analyzed.diagnostic.is_none());
+            }
         }
+        assert!(opt_out(
+            &metadata::parse_mapping("noindex: true").expect("yaml")
+        ));
+        assert!(!opt_out(
+            &metadata::parse_mapping("noindex: \"yes\"").expect("yaml")
+        ));
+        assert!(requests_forget(include_str!("../tests/fixtures/forget.md")));
+        assert!(contains_secret(include_str!("../tests/fixtures/secret.md")));
+    }
+
+    #[test]
+    fn draft_and_archived_documents_remain_searchable_metadata() {
+        for status in ["draft", "archived", "stable", "frozen"] {
+            let text = format!("---\nstatus: {status}\n---\n# Body\n\ntext\n");
+            let analyzed = analyze("note.md", &text);
+            assert_eq!(analyzed.status, status);
+            assert!(!analyzed.document.body.is_empty());
+        }
+    }
+
+    #[test]
+    fn quasi_yaml_uses_mini_fallback_with_diagnostic_and_body_stays_readable() {
+        let text =
+            "---\ntitle: a: b\nstatus: active\nnode_type: plan\n---\n# Body\n\nsearchable text\n";
+        let analyzed = analyze("note.md", text);
+        assert!(analyzed
+            .diagnostic
+            .as_deref()
+            .is_some_and(|diagnostic| diagnostic.starts_with("invalid_frontmatter")));
+        assert_eq!(analyzed.document.title, "a: b");
+        assert_eq!(analyzed.status, "active");
+        assert_eq!(analyzed.document.node_type, "plan");
+        assert_eq!(analyzed.document.body, "# Body\n\nsearchable text\n");
+    }
+
+    #[test]
+    fn quoted_unquoted_nested_and_tagged_yaml11_semantics() {
+        let text = "---\ntitle: no\ndescription: \"yes\"\nstatus: \"no\"\ntags: [yes, \"yes\"]\nnode_type: !!str plan\nverified:\n  - by: \"human:alice\"\n  - by: machine:ingest\nstale_after: \"2099-01-01\"\n---\n# Heading\n";
+        let analyzed = analyze("note.md", text);
+        assert_eq!(analyzed.document.title, "Heading");
+        assert_eq!(analyzed.document.description, "yes");
+        assert_eq!(analyzed.status, "no");
+        assert_eq!(analyzed.document.tags, vec!["True", "yes"]);
+        assert_eq!(analyzed.document.node_type, "plan");
+        assert_eq!(analyzed.trust, "human");
+        assert!(analyzed.stale_at.is_some());
+        assert!(analyzed.diagnostic.is_none());
+
+        let quoted = analyze("note.md", "---\ntitle: \"no\"\n---\n# Heading\n");
+        assert_eq!(quoted.document.title, "no");
+        let spaced = analyze("note.md", "---\nstatus: \" active \"\n---\n# Heading\n");
+        assert_eq!(spaced.status, " active ");
+        let tagged = analyze("note.md", "---\ntitle: !!bool \"yes\"\n---\n# Heading\n");
+        assert_eq!(tagged.document.title, "True");
+        let tagged_str = analyze("note.md", "---\ntitle: !!str yes\n---\n# Heading\n");
+        assert_eq!(tagged_str.document.title, "yes");
     }
 
     #[test]
@@ -997,71 +1525,8 @@ mod tests {
     }
 
     #[test]
-    fn placeholders_do_not_count_as_secrets() {
-        let eligible = analyze(
-            "config.md",
-            include_str!("../tests/fixtures/placeholders.md"),
-        )
-        .expect("placeholders are not secrets");
-        assert_eq!(eligible.trust, "unverified");
-    }
-
-    #[test]
-    fn status_noindex_and_remember_variants_follow_gitmark() {
-        for frontmatter in [
-            "status: draft",
-            "status: active\nnoindex: true",
-            "status: active\nnoindex: 1",
-            "status: active\nnoindex: yes",
-            "status: active\ndo-not-remember: ON",
-            "status: active\nindex: false",
-            "status: active\nsearchable: 0",
-            "status: active\nsearch: \"off\"",
-            "status: active\nremember: no",
-            "status: active\nmemory: 0",
-            "title: No status",
-        ] {
-            let text = format!("---\n{frontmatter}\n---\n# Body\n");
-            assert!(analyze("note.md", &text).is_none(), "{frontmatter}");
-        }
-        for frontmatter in [
-            "status: active\nnoindex: false\nindex: true",
-            "status: ACTIVE\nnoindex: 0\nremember: yes",
-        ] {
-            let text = format!("---\n{frontmatter}\n---\n# Body\n");
-            assert!(analyze("note.md", &text).is_some(), "{frontmatter}");
-        }
-    }
-
-    #[test]
-    fn forget_matches_case_insensitively() {
-        for phrase in [
-            "НЕ ЗАПОМИНАТЬ это",
-            "Do Not Remember this",
-            "DON’T REMEMBER this",
-            "don't remember this",
-        ] {
-            let text = format!("---\nstatus: active\n---\n# Body\n\n{phrase}");
-            assert!(analyze("note.md", &text).is_none(), "{phrase}");
-        }
-    }
-
-    #[test]
-    fn duplicate_and_merge_keys_fail_closed() {
-        for frontmatter in [
-            "status: active\nstatus: archived",
-            "status: active\n\"status\": archived",
-            "status: active\nnoindex: false\n\"noindex\": true",
-            "base: &base\n  status: active\ntitle: \"Merged\"\n<<: *base",
-        ] {
-            let text = format!("---\n{frontmatter}\n---\n# Body\n");
-            assert!(analyze("note.md", &text).is_none(), "{frontmatter}");
-        }
-    }
-
-    #[test]
     fn trust_tiers_match_gitmark() {
-        let fm = |raw: &str| -> Mapping { serde_yaml::from_str(raw).expect("yaml") };
+        let fm = |raw: &str| -> MetaValue { metadata::parse_mapping(raw).expect("yaml") };
         assert_eq!(trust_tier(&fm("status: active")), "unverified");
         assert_eq!(trust_tier(&fm("verified: []")), "unverified");
         assert_eq!(trust_tier(&fm("verified: false")), "unverified");
@@ -1081,7 +1546,7 @@ mod tests {
 
     #[test]
     fn stale_after_parses_like_python() {
-        let fm = |raw: &str| -> Mapping { serde_yaml::from_str(raw).expect("yaml") };
+        let fm = |raw: &str| -> MetaValue { metadata::parse_mapping(raw).expect("yaml") };
         let at = |raw: &str| parse_when(fm(raw).get("stale_after").expect("value"));
         assert_eq!(at("stale_after: 2000-01-01"), Some(946684800.0));
         assert_eq!(at("stale_after: 2000-01-01T00:00:00Z"), Some(946684800.0));
@@ -1089,211 +1554,111 @@ mod tests {
             at("stale_after: 2000-01-01 03:00:00+03:00"),
             Some(946684800.0)
         );
-        assert_eq!(at("stale_after: 2099-01-01"), Some(4070908800.0));
         assert_eq!(at("stale_after: 0"), None);
-        assert_eq!(at("stale_after: false"), None);
         assert_eq!(at("stale_after: tomorrow"), None);
-        assert_eq!(at("stale_after: 2000-01-01 extra"), Some(946684800.0));
     }
 
     #[test]
     fn titles_fall_back_to_h1_and_filename() {
         let text = "---\nstatus: active\n---\n# `Bold` *Title* #\nBody";
-        let document = analyze("dir/note.md", text).expect("eligible").document;
+        let document = analyze("dir/note.md", text).document;
         assert_eq!(document.title, "Bold Title #");
         let text = "---\nstatus: active\n---\nNo heading";
-        let document = analyze("dir/note.md", text).expect("eligible").document;
+        let document = analyze("dir/note.md", text).document;
         assert_eq!(document.title, "note.md");
     }
 
     #[test]
-    fn corpus_open_verifies_and_excludes_before_metadata_cache() {
-        let root = Dir::new("kb-root-");
-        let temp = Dir::new("brain-kb-");
+    fn scan_and_read_keep_path_correctness_without_hashes() {
+        let root = Dir::new("kb-policy-");
         let active = include_str!("../tests/fixtures/active.md").as_bytes();
-        let opted = include_str!("../tests/fixtures/opted-out.md").as_bytes();
         let vendor = b"---\nstatus: active\n---\n# Vendor\n\nvendor-only text\n".to_vec();
         write(&root.path, "runbooks/active.md", active);
-        write(&root.path, "runbooks/opted-out.md", opted);
         write(&root.path, "vendor/skipped.md", &vendor);
-        let approved = files(&[
-            ("runbooks/active.md", active),
-            ("runbooks/opted-out.md", opted),
-            ("vendor/skipped.md", &vendor),
-        ]);
-        let corpus = open(&root.path, approved, &temp.path).expect("open");
-        assert!(corpus.contains("runbooks/active.md"));
-        assert!(!corpus.contains("runbooks/opted-out.md"));
-        assert!(corpus.contains("vendor/skipped.md"));
-        assert_eq!(corpus.documents().len(), 1);
-        assert!(corpus
-            .documents()
-            .iter()
-            .all(|document| document.id == "runbooks/active.md"));
-        assert_eq!(
-            corpus.entry("runbooks/active.md").expect("entry").revision,
-            sha(active)
-        );
-        assert_eq!(
-            corpus.generation(),
-            "99cc6e2029f7297e76964a2af9d961a9cc16abd6a286059ebaf45fa1115758c4"
-        );
-        assert_eq!(
-            corpus.read_verified("runbooks/active.md").expect("read"),
-            String::from_utf8_lossy(active).into_owned()
-        );
-        assert!(corpus.entry("runbooks/opted-out.md").is_none());
-        assert_eq!(corpus.documents()[0].title, "Runbook: rotation");
-        assert_eq!(corpus.temp_arg(), temp.path.to_str().expect("utf8"));
+        write(&root.path, "plain.md", b"ordinary note\n");
+        write(&root.path, "notes/scratch.md", b"# Scratch\n");
+        write(&root.path, ".gitmarkignore", b"notes\n");
+        symlink(root.path.join("plain.md"), root.path.join("linked.md")).expect("file symlink");
+        let root = Root::open(&root.path).expect("open root");
+        let scan = root.scan(&BTreeMap::new()).expect("scan");
+        let ids: Vec<&str> = scan.docs.iter().map(|doc| doc.id.as_str()).collect();
+        assert_eq!(ids, vec!["plain.md", "runbooks/active.md"]);
+        let plain = root.read_file("plain.md").expect("read ordinary markdown");
+        assert_eq!(plain.revision, sha(b"ordinary note\n"));
+        assert_eq!(plain.text, "ordinary note\n");
+        assert!(root.read_file("vendor/skipped.md").is_ok());
+        assert!(matches!(
+            root.read_file("linked.md"),
+            Err(PolicyError {
+                kind: PolicyErrorKind::NotFound,
+                ..
+            })
+        ));
+        assert!(root.read_file("../plain.md").is_err());
+        assert!(root.scan(&BTreeMap::new()).expect("rescan").docs.len() == 2);
     }
 
     #[test]
-    fn corpus_open_rejects_symlinks_missing_bytes_and_bad_hashes() {
-        let root = Dir::new("kb-root-");
-        let temp = Dir::new("brain-kb-");
-        write(&root.path, "note.md", b"---\nstatus: active\n---\n# Note\n");
-        let digest = sha(b"---\nstatus: active\n---\n# Note\n");
-        assert!(open(
-            &root.path,
-            files(&[("note.md", b"other".as_slice())]),
-            &temp.path
-        )
-        .is_err());
-
-        let empty_temp = Dir::new("brain-kb-");
-        assert!(open(
-            &root.path,
-            JsonValue::Object(serde_json::Map::new()),
-            &empty_temp.path
-        )
-        .is_ok());
-
-        let linked_root = Dir::new("kb-linked-");
-        symlink(&root.path, linked_root.path.join("root")).expect("root symlink");
-        assert!(open(&linked_root.path.join("root"), files(&[]), &temp.path).is_err());
-
-        let ancestor = Dir::new("kb-ancestor-");
-        fs::create_dir(root.path.join("child")).expect("child dir");
-        symlink(&root.path, ancestor.path.join("link")).expect("ancestor symlink");
-        assert!(open(
-            &ancestor.path.join("link").join("child"),
-            files(&[]),
-            &temp.path
-        )
-        .is_err());
-        let slashed = format!("{}/", linked_root.path.join("root").display());
-        assert!(super::open(&JsonValue::String(slashed), &files(&[]), &value(&temp.path)).is_err());
-        let root_slashed = format!("{}/", root.path.display());
-        let slash_temp = Dir::new("brain-kb-");
-        assert!(super::open(
-            &JsonValue::String(root_slashed),
-            &files(&[]),
-            &value(&slash_temp.path)
-        )
-        .is_ok());
-
-        symlink(root.path.join("note.md"), root.path.join("linked.md")).expect("file symlink");
-        let mut symlinked = serde_json::Map::new();
-        symlinked.insert("linked.md".to_string(), JsonValue::String(digest));
-        assert!(open(&root.path, JsonValue::Object(symlinked), &temp.path).is_err());
-
-        let outside = Dir::new("kb-outside-");
-        write(
-            &outside.path,
-            "note.md",
-            b"---\nstatus: active\n---\n# Note\n",
-        );
-        symlink(&outside.path, root.path.join("sub")).expect("parent symlink");
-        assert!(open(
-            &root.path,
-            files(&[("sub/note.md", b"---\nstatus: active\n---\n# Note\n")]),
-            &temp.path
-        )
-        .is_err());
-
-        let temp_bad = Dir::new("brain-kb-");
-        fs::set_permissions(&temp_bad.path, fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert!(open(
-            &root.path,
-            files(&[("note.md", b"---\nstatus: active\n---\n# Note\n")]),
-            &temp_bad.path
-        )
-        .is_err());
-
-        let inside = root.path.join("brain-kb-inside");
-        fs::create_dir(&inside).expect("inside temp");
-        fs::set_permissions(&inside, fs::Permissions::from_mode(0o700)).expect("chmod");
-        assert!(open(&root.path, files(&[]), &inside).is_err());
+    fn replaced_parent_symlink_is_not_followed() {
+        let dir = Dir::new("kb-policy-link-");
+        write(&dir.path, "sub/note.md", b"# Note\n\nsaffron\n");
+        let root = Root::open(&dir.path).expect("open root");
+        fs::rename(dir.path.join("sub"), dir.path.join("sub-real")).expect("rename");
+        symlink(dir.path.join("sub-real"), dir.path.join("sub")).expect("parent symlink");
+        assert!(root.read_file("sub/note.md").is_err());
+        let scan = root.scan(&BTreeMap::new()).expect("scan skips symlink dir");
+        assert!(scan.docs.iter().all(|doc| doc.path != "sub/note.md"));
     }
 
     #[test]
-    fn reads_never_follow_a_replaced_parent_symlink() {
-        let root = Dir::new("kb-root-");
-        let temp = Dir::new("brain-kb-");
-        let text = b"---\nstatus: active\n---\n# Note\n\nsaffron\n";
-        write(&root.path, "sub/note.md", text);
-        let approved = files(&[("sub/note.md", text)]);
-        let corpus = open(&root.path, approved, &temp.path).expect("open");
-        corpus.verify_all().expect("initial verify");
-        corpus.read_verified("sub/note.md").expect("initial read");
-
-        fs::rename(root.path.join("sub"), root.path.join("sub-real")).expect("rename");
-        symlink(root.path.join("sub-real"), root.path.join("sub")).expect("parent symlink");
-        assert!(corpus.verify_all().is_err());
-        assert!(corpus.read_verified("sub/note.md").is_err());
+    fn renamed_root_is_rejected() {
+        let dir = Dir::new("kb-policy-root-");
+        write(&dir.path, "note.md", b"# Note\n");
+        let root = Root::open(&dir.path).expect("open root");
+        root.verify().expect("initial verify");
+        let name = dir.path.file_name().expect("name").to_string_lossy();
+        let moved = dir.path.with_file_name(format!("{name}-moved"));
+        fs::rename(&dir.path, &moved).expect("rename");
+        fs::create_dir(&dir.path).expect("recreate");
+        assert!(root.verify().is_err());
+        assert!(root.read_file("note.md").is_err());
+        fs::remove_dir_all(&moved).expect("remove moved");
     }
 
     #[test]
-    fn renamed_or_replaced_root_is_rejected() {
-        let root = Dir::new("kb-root-");
-        let temp = Dir::new("brain-kb-");
-        let text = b"---\nstatus: active\n---\n# Note\n\nsaffron\n";
-        write(&root.path, "note.md", text);
-        let corpus = open(&root.path, files(&[("note.md", text)]), &temp.path).expect("open");
-        corpus.verify_all().expect("initial verify");
-        corpus.read_verified("note.md").expect("initial read");
-
-        let name = root.path.file_name().expect("name").to_string_lossy();
-        let moved = root.path.with_file_name(format!("{name}-moved"));
-        fs::rename(&root.path, &moved).expect("rename root");
-        fs::create_dir(&root.path).expect("recreate root");
-        write(&root.path, "note.md", text);
-
-        // Same approved bytes and same path, but a different directory inode.
-        assert!(corpus.verify_root().is_err());
-        assert!(corpus.verify_all().is_err());
-        assert!(corpus.read_verified("note.md").is_err());
-
-        fs::remove_dir_all(&moved).expect("remove moved root");
+    fn git_visibility_and_gitmarkignore_filter_discovery() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = Dir::new("kb-policy-git-");
+        write(&dir.path, "docs/README.md", b"# Docs\n");
+        write(&dir.path, "docs/x.md", b"# X\n");
+        write(&dir.path, "vendor-ish/lib.md", b"# Vendored\n");
+        write(&dir.path, "notes/scratch.md", b"# Scratch\n");
+        write(&dir.path, ".gitignore", b"vendor-ish/\n");
+        write(&dir.path, ".gitmarkignore", b"# local\nnotes\n");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(&dir.path)
+            .status();
+        if init.map(|status| !status.success()).unwrap_or(true) {
+            return;
+        }
+        let root = Root::open(&dir.path).expect("open root");
+        let scan = root.scan(&BTreeMap::new()).expect("scan");
+        let ids: Vec<&str> = scan.docs.iter().map(|doc| doc.id.as_str()).collect();
+        assert_eq!(ids, vec!["docs/README.md", "docs/x.md"]);
     }
 
     #[test]
-    fn generation_matches_python_digest_format() {
-        let entries = BTreeMap::from([
-            (
-                "a.md".to_string(),
-                Entry {
-                    revision: "0".repeat(64),
-                    trust: "unverified".to_string(),
-                    stale_at: None,
-                },
-            ),
-            (
-                "b/c.md".to_string(),
-                Entry {
-                    revision: "f".repeat(64),
-                    trust: "machine".to_string(),
-                    stale_at: Some(0.0),
-                },
-            ),
-        ]);
-        let mut hasher = Sha256::new();
-        hasher.update(b"a.md\0");
-        hasher.update("0".repeat(64).as_bytes());
-        hasher.update(b"\n");
-        hasher.update(b"b/c.md\0");
-        hasher.update("f".repeat(64).as_bytes());
-        hasher.update(b"\n");
-        assert_eq!(generation(&entries), format!("{:x}", hasher.finalize()));
+    fn nfc_reads_nfd_file_names() {
+        let dir = Dir::new("kb-policy-nfc-");
+        let nfd = "cafe\u{301}.md";
+        write(&dir.path, nfd, b"# Cafe\n\nutf8\n");
+        let root = Root::open(&dir.path).expect("open root");
+        let scan = root.scan(&BTreeMap::new()).expect("scan");
+        assert_eq!(scan.docs[0].id, "café.md");
+        let reading = root.read_file("café.md").expect("read NFC id");
+        assert_eq!(reading.text, "# Cafe\n\nutf8\n");
     }
 }

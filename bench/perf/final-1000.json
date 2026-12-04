@@ -1,0 +1,720 @@
+{
+  "schema": "brain-perf/1",
+  "complete": true,
+  "phase": "final",
+  "requestedPhases": [
+    "fixture",
+    "residents",
+    "cli",
+    "concurrency",
+    "reference",
+    "runtime",
+    "incremental"
+  ],
+  "completedPhases": [
+    "fixture",
+    "residents",
+    "reference",
+    "concurrency",
+    "cli",
+    "runtime",
+    "incremental"
+  ],
+  "missingPhases": [],
+  "generatedAt": "2026-12-04T15:31:43.767Z",
+  "invocation": {
+    "docs": 1000,
+    "reps": 5,
+    "cliReps": 3,
+    "concurrency": 8,
+    "newProtocol": true,
+    "variants": [
+      "supplied-new",
+      "gitmark-rows",
+      "gitmark-python-cli",
+      "gitmark-rust-cli"
+    ],
+    "reference": "python-packet",
+    "incremental": true,
+    "suppliedWorker": "de964ae9699007414248d2574f6f557122a9ec8162ae5e6c93bb7519344c0828",
+    "suppliedCli": "8f4a38e035d58ab03ea957c9270011fc5b318f53114635c4e4d8b7610feb83a5"
+  },
+  "pinned": {
+    "repository": "https://github.com/vakovalskii/ontoship",
+    "revision": "cb5de9a4bb6b30654e04777fa2461bf39f9433db",
+    "gitmarkSha256": "5eb453400fd47622ecc61e3232b036e5c861e50d6421237e6708aee1968abe3f",
+    "gitmarkSha256Actual": "5eb453400fd47622ecc61e3232b036e5c861e50d6421237e6708aee1968abe3f",
+    "verified": true
+  },
+  "corpus": {
+    "documents": 1000,
+    "questions": 46,
+    "positive": 40,
+    "negative": 6,
+    "corpusSha256": "e7ae4b39f652eee7679dd755ceab2229d9c381831dc2f9eaf8aa018c934e8252",
+    "labelsSha256": "494ba754ea41d20151cac70d006271fac165142cdeb80252469d7841bca3f391",
+    "bytes": 1792350,
+    "sections": {
+      "min": 8,
+      "max": 12,
+      "total": 10000
+    },
+    "coldIndexMs": 3127.472833,
+    "indexBytes": 13905920
+  },
+  "binaries": {
+    "frozenRust": {
+      "path": "frozen-rust-7b2f2347",
+      "sha256": "7b2f23477219a3ac41ea496f7e40f352cf30d0a419c6d1344c3241e455ab9589",
+      "bytes": 4651744,
+      "mtime": "2026-12-01T18:13:38.578Z"
+    },
+    "suppliedWorker": {
+      "path": "supplied-worker",
+      "sha256": "de964ae9699007414248d2574f6f557122a9ec8162ae5e6c93bb7519344c0828",
+      "bytes": 6187328,
+      "mtime": "2026-12-04T15:28:00.993Z"
+    },
+    "suppliedCli": {
+      "path": "supplied-cli",
+      "sha256": "8f4a38e035d58ab03ea957c9270011fc5b318f53114635c4e4d8b7610feb83a5",
+      "bytes": 6499952,
+      "mtime": "2026-12-04T15:28:00.839Z"
+    },
+    "legacyWorkerSha256": "879d2e3d543d1d0bf7cad055a6c8ee29f02582d1ae9da943f0f3e5fe4b58a6c8"
+  },
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpus": 10,
+    "cpu": "Apple M1 Pro",
+    "loadavg": [
+      5.27587890625,
+      5.943359375,
+      7.1396484375
+    ],
+    "bun": "bun 1.4.4",
+    "node": "26.3.0",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "python": "Python 3.9.6"
+  },
+  "noise": {
+    "loadAtStart": 4.6708984375,
+    "cpus": 10,
+    "forcedNoisy": false,
+    "comparable": true
+  },
+  "protocol": {
+    "corpus": "pilot/scale/generator.ts; every indexed file is in the binding; approval changes excluded",
+    "packet": "the native engine returns the complete packet; the frozen adapter is only an old-reference baseline; excerpts and 2048-byte budget are native work",
+    "resident": "pilot/gitmark/worker.py imports pinned gitmark.py; rows are SQLite ranking plus Python row serialization",
+    "packetPython": "pilot/baselines/kb_worker.py imports pinned gitmark.py and implements the old packet contract through the frozen adapter",
+    "cli": "Python pinned gitmark.py or the supplied Rust CLI once per query; latency includes process startup, SQLite open, search and JSON output",
+    "concurrency": "N independent worker processes, each running its assigned labels sequentially; workers run concurrently, so at most N requests are in flight",
+    "updates": "GitMark CLI rebuilds the index; the frozen packet workers have no update command; the new engine index command is incremental",
+    "newProtocol": "direct JSONL: open(root,index) opens an existing persistent index, search returns results/bytes/omitted/generation, index is the refresh, read(path,revision), close",
+    "workerAssumption": "a legacy supplied worker is measured only through the frozen adapter; --new-protocol measures the direct native open/index/search/read/close protocol. Production kb.ts is a thin native RPC and does not format packets",
+    "cliAssumption": "a supplied CLI must accept <cli> --root ROOT search QUERY -k 5 --json and print gitmark-compatible rows"
+  },
+  "cliIsolation": {
+    "pythonIndex": "fixture root .gitmark/index.db",
+    "rustIndex": "isolated corpus copy .gitmark/index.db",
+    "shared": false
+  },
+  "scenarios": {
+    "cold": {
+      "indexMs": 3127.472833,
+      "indexBytes": 13905920,
+      "nativeIndex": {
+        "indexMs": 1649.3492500000002,
+        "indexBytes": 18194432
+      },
+      "cli": {
+        "python": {
+          "indexMs": 3127.472833,
+          "indexBytes": 13905920
+        },
+        "rust": {
+          "indexMs": 1129.0087499999936,
+          "indexBytes": 18194432
+        }
+      }
+    },
+    "warmed": [
+      {
+        "name": "gitmark-rows",
+        "boundary": "resident-rows",
+        "openMs": 177.48683299999993,
+        "firstSearchMs": 18.481416999999965,
+        "reopenMs": 92.28108299999985,
+        "reopenFirstSearchMs": 11.384083000000828,
+        "warm": {
+          "n": 230,
+          "min": 0.8034169999991718,
+          "p50": 8.397249999999985,
+          "p95": 35.784207999999126,
+          "max": 81.94362499999988,
+          "mean": 14.703812682608726,
+          "p99": 53.31325000000106
+        },
+        "quality": {
+          "positives": 40,
+          "negatives": 6,
+          "complete": 40,
+          "hits": 45,
+          "expected": 45,
+          "refusals": 6,
+          "falsePositives": 0
+        },
+        "unstableIds": 0,
+        "memoryBytes": 16285696
+      },
+      {
+        "name": "supplied-new",
+        "boundary": "packet",
+        "openMs": 41.27091699999983,
+        "firstSearchMs": 22.983667000000423,
+        "reopenMs": 18.162000000000262,
+        "reopenFirstSearchMs": 7.231874999999491,
+        "warm": {
+          "n": 230,
+          "min": 0.41379200000119454,
+          "p50": 6.312291000000187,
+          "p95": 30.035666999998284,
+          "max": 119.41379099999995,
+          "mean": 11.658608726086966,
+          "p99": 35.45512500000041
+        },
+        "quality": {
+          "positives": 40,
+          "negatives": 6,
+          "complete": 40,
+          "hits": 45,
+          "expected": 45,
+          "refusals": 6,
+          "falsePositives": 0
+        },
+        "unstableIds": 0,
+        "memoryBytes": 15958016,
+        "maxPacketBytes": 2045,
+        "packetEvaluatedAt": 1796398250.807786,
+        "readMs": {
+          "n": 40,
+          "min": 0.09620800000084273,
+          "p50": 0.13529099999868777,
+          "p95": 0.28641699999934644,
+          "max": 0.338832999999795,
+          "mean": 0.14951869999990777
+        }
+      }
+    ],
+    "referenceOnly": {
+      "name": "python-packet-reference",
+      "qualityOnly": true,
+      "queries": 46,
+      "quality": {
+        "positives": 40,
+        "negatives": 6,
+        "complete": 40,
+        "hits": 45,
+        "expected": 45,
+        "refusals": 6,
+        "falsePositives": 0
+      },
+      "elapsedMs": 15603.844125000001,
+      "queryLatency": {
+        "n": 46,
+        "min": 168.48754199999894,
+        "p50": 210.12287500000093,
+        "p95": 268.1031660000008,
+        "max": 2264.055457999999,
+        "mean": 261.5866783695651
+      },
+      "maxPacketBytes": 2045
+    },
+    "cli": {
+      "baseline": {
+        "name": "gitmark-python-cli",
+        "warm": {
+          "n": 138,
+          "min": 119.30691600000137,
+          "p50": 174.6388339999976,
+          "p95": 257.35629200000403,
+          "max": 321.7784580000007,
+          "mean": 181.62737257970994,
+          "p99": 293.70354099999895
+        },
+        "quality": {
+          "positives": 40,
+          "negatives": 6,
+          "complete": 40,
+          "hits": 45,
+          "expected": 45,
+          "refusals": 6,
+          "falsePositives": 0
+        },
+        "startupFloor": {
+          "n": 5,
+          "min": 112.04620799999975,
+          "p50": 147.35345799999777,
+          "p95": 234.62658299999748,
+          "max": 234.62658299999748,
+          "mean": 158.42982479999847
+        },
+        "unstableIds": 0,
+        "isolated": false
+      },
+      "supplied": {
+        "name": "gitmark-rust-cli",
+        "warm": {
+          "n": 138,
+          "min": 16.39600000000064,
+          "p50": 28.95508400000108,
+          "p95": 55.4540829999969,
+          "max": 63.40637499999866,
+          "mean": 31.99735718115957,
+          "p99": 61.7332499999975
+        },
+        "quality": {
+          "positives": 40,
+          "negatives": 6,
+          "complete": 40,
+          "hits": 45,
+          "expected": 45,
+          "refusals": 6,
+          "falsePositives": 0
+        },
+        "startupFloor": {
+          "n": 5,
+          "min": 12.520666999997047,
+          "p50": 19.866915999999037,
+          "p95": 24.802292000000307,
+          "max": 24.802292000000307,
+          "mean": 19.450416599998427
+        },
+        "unstableIds": 0,
+        "coldIndexMs": 1129.0087499999936,
+        "indexBytes": 18194432,
+        "isolated": true
+      }
+    },
+    "concurrency": [
+      {
+        "name": "supplied-new",
+        "workers": 8,
+        "n": 46,
+        "min": 0.8089589999981399,
+        "p50": 10.860540999998193,
+        "p95": 33.82037499999933,
+        "max": 34.07216700000208,
+        "mean": 14.23476082608716,
+        "quality": {
+          "positives": 40,
+          "negatives": 6,
+          "complete": 40,
+          "hits": 45,
+          "expected": 45,
+          "refusals": 6,
+          "falsePositives": 0
+        },
+        "p50OverSingleP50": 1.7205387077366794,
+        "p95OverSingleP95": 1.1260071234642888
+      }
+    ],
+    "incremental": {
+      "changedDocumentSha256": "ce88ae94e9ffc23bea3c38227cf558f058302b63be0125de72f9973afae71d11",
+      "newRevision": "102cceef5a091c245a74b00d7d11dfe1fa4b3aab7648314222630acf4617e03c",
+      "gitmarkFullIndexMs": 1964.4221670000043,
+      "gitmarkSearchMs": 196.29758299999958,
+      "gitmarkVisibleMs": 2160.719750000004,
+      "gitmarkFound": true,
+      "packetWorkerProtocol": "legacy open/search/read/close only; no update command",
+      "packetReopenAfterUpdate": {
+        "skipped": "frozen-rust not selected"
+      },
+      "nativeProtocol": {
+        "indexMs": 489.52404099999694,
+        "searchMs": 4.1521669999929145,
+        "visibleMs": 493.67620799998986,
+        "found": true,
+        "hits": 1
+      },
+      "note": "GitMark CLI rebuilds the full index; the native engine refresh is the incremental path. The legacy packet result is a reopen with an updated binding, not an engine-internal update"
+    },
+    "runtime": {
+      "worker": "supplied-new",
+      "binarySha256": "de964ae9699007414248d2574f6f557122a9ec8162ae5e6c93bb7519344c0828",
+      "corpus": "isolated-copy",
+      "context": {
+        "documentSha256": "ce88ae94e9ffc23bea3c38227cf558f058302b63be0125de72f9973afae71d11",
+        "writeToVisibleMs": 84.00770799999736,
+        "finalRequestMs": 25.152957999998762,
+        "attempts": 2,
+        "visible": true,
+        "withinDeadline": true,
+        "withinOneSecond": true,
+        "hitCurrent": true,
+        "sourceVerified": true,
+        "firstContextMs": 808.5685420000009,
+        "initialIndexBuild": true,
+        "refresh": {
+          "changed": true,
+          "watched": true,
+          "watchFailed": false
+        },
+        "firstContextRefresh": {
+          "changed": true,
+          "watched": true,
+          "watchFailed": false
+        }
+      },
+      "journal": {
+        "request": "perf-watch-journal",
+        "samples": 64,
+        "put": {
+          "n": 64,
+          "min": 0.2394579999963753,
+          "p50": 0.44329100000322796,
+          "p95": 0.785875000001397,
+          "max": 1.0522920000003069,
+          "mean": 0.4567616718751424
+        },
+        "read": {
+          "n": 64,
+          "min": 0.09583399999974063,
+          "p50": 0.18112500000279397,
+          "p95": 0.3012499999967986,
+          "max": 6.6840420000007725,
+          "mean": 0.28642318749973583
+        },
+        "warm": {
+          "put": true,
+          "read": true,
+          "recall": true
+        },
+        "valuesVerified": true,
+        "versionsVerified": true,
+        "withinTarget": true
+      }
+    }
+  },
+  "qualityChecks": {
+    "packetPairs": {
+      "pairs": 0,
+      "equal": 0,
+      "mismatchedCases": []
+    },
+    "readParity": {
+      "pairs": 0,
+      "equal": 0,
+      "total": 0
+    },
+    "referenceParity": {
+      "packets": {
+        "pairs": 46,
+        "equal": 46,
+        "mismatchedCases": []
+      },
+      "read": {
+        "pairs": 40,
+        "equal": 40
+      },
+      "evaluatedAt": {
+        "native": true,
+        "reference": false,
+        "comparable": false
+      }
+    },
+    "cliParity": {
+      "pairs": 46,
+      "equal": 46,
+      "mismatchedQueries": 0,
+      "mismatchedIds": 0
+    },
+    "intentionalDifferences": [
+      "approval/denial behavior is out of scope: every fixture document is indexed and comparable in both packet paths",
+      "native packet evaluatedAt is preserved; the frozen Python oracle has no evaluatedAt envelope field"
+    ],
+    "packetComparability": "selected packet variants share the same corpus, metadata and no-approval binding; results are compared field-for-field"
+  },
+  "reportedBaseline": {
+    "50": {
+      "workers/python-rc": {
+        "n": 138,
+        "p50": 16.03033400000004,
+        "p95": 21.280499999999847,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "workers/rust-rc": {
+        "n": 138,
+        "p50": 19.492749999999887,
+        "p95": 24.19300000000021,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/gitmark": {
+        "n": 138,
+        "p50": 4.4265419999999835,
+        "p95": 8.304125000000113,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/gitmark-cli": {
+        "n": 138,
+        "p50": 143.3003750000007,
+        "p95": 305.17399999999907,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/qmd": {
+        "n": 138,
+        "p50": 0.1960409999999797,
+        "p95": 0.31895900000000665,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "engines/fts": {
+        "n": 138,
+        "p50": 0.0538749999999979,
+        "p95": 0.12625000000000597,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "engines/rust": {
+        "n": 138,
+        "p50": 0.0484170000000006,
+        "p95": 0.11916599999999988,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "engines/vec-lex": {
+        "n": 138,
+        "p50": 0.17529100000000142,
+        "p95": 0.26941600000000676,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/vec": {
+        "n": 138,
+        "p50": 0.2755830000000117,
+        "p95": 0.43654199999998866,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "controls/gitmark-cli": {
+        "n": 138,
+        "p50": 162.448,
+        "p95": 211.287,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "controls/gitmark-inproc": {
+        "n": 138,
+        "p50": 4.092,
+        "p95": 8.152,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "controls/omp-grep-literal": {
+        "n": 138,
+        "p50": 124.507,
+        "p95": 152.726,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "controls/omp-grep-keyword": {
+        "n": 138,
+        "p50": 124.737,
+        "p95": 149.035,
+        "complete": 15,
+        "hits": 16,
+        "refusals": 6
+      },
+      "controls/rg-literal": {
+        "n": 138,
+        "p50": 10.39,
+        "p95": 21.63,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "controls/rg-keyword": {
+        "n": 138,
+        "p50": 8.465,
+        "p95": 19.001,
+        "complete": 15,
+        "hits": 16,
+        "refusals": 6
+      },
+      "controls/ast-direct": {
+        "n": 138,
+        "p50": 7.101,
+        "p95": 14.912,
+        "complete": 0,
+        "hits": 0,
+        "refusals": 6
+      },
+      "controls/ast-keyword": {
+        "n": 138,
+        "p50": 23.475,
+        "p95": 51.874,
+        "complete": 15,
+        "hits": 16,
+        "refusals": 6
+      }
+    },
+    "1000": {
+      "workers/python-rc": {
+        "n": 138,
+        "p50": 245.34737499999756,
+        "p95": 291.8117079999938,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "workers/rust-rc": {
+        "n": 138,
+        "p50": 312.79912500000137,
+        "p95": 355.8207910000001,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/gitmark": {
+        "n": 138,
+        "p50": 7.716625000000022,
+        "p95": 31.60870799999975,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/gitmark-cli": {
+        "n": 138,
+        "p50": 152.35620800000015,
+        "p95": 206.35537499999919,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/qmd": {
+        "n": 138,
+        "p50": 0.45325000000002547,
+        "p95": 1.0652910000001157,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "engines/fts": {
+        "n": 138,
+        "p50": 0.09616600000001085,
+        "p95": 0.7347910000000013,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "engines/rust": {
+        "n": 138,
+        "p50": 0.06358299999999417,
+        "p95": 0.7363339999999994,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "engines/vec-lex": {
+        "n": 138,
+        "p50": 0.2149169999999998,
+        "p95": 1.8629999999999995,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "engines/vec": {
+        "n": 138,
+        "p50": 0.3469169999999622,
+        "p95": 2.132417000000032,
+        "complete": 39,
+        "hits": 44,
+        "refusals": 6
+      },
+      "controls/gitmark-cli": {
+        "n": 138,
+        "p50": 154.843,
+        "p95": 183.414,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "controls/gitmark-inproc": {
+        "n": 138,
+        "p50": 7.831,
+        "p95": 30.206,
+        "complete": 40,
+        "hits": 45,
+        "refusals": 6
+      },
+      "controls/omp-grep-literal": {
+        "n": 138,
+        "p50": 227.082,
+        "p95": 262.19,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "controls/omp-grep-keyword": {
+        "n": 138,
+        "p50": 212.205,
+        "p95": 254.091,
+        "complete": 12,
+        "hits": 13,
+        "refusals": 6
+      },
+      "controls/rg-literal": {
+        "n": 138,
+        "p50": 120.032,
+        "p95": 145.09,
+        "complete": 18,
+        "hits": 18,
+        "refusals": 6
+      },
+      "controls/rg-keyword": {
+        "n": 138,
+        "p50": 121.349,
+        "p95": 143.309,
+        "complete": 12,
+        "hits": 13,
+        "refusals": 6
+      },
+      "controls/ast-direct": {
+        "n": 138,
+        "p50": 119.455,
+        "p95": 139.613,
+        "complete": 0,
+        "hits": 0,
+        "refusals": 6
+      },
+      "controls/ast-keyword": {
+        "n": 138,
+        "p50": 424.943,
+        "p95": 455.269,
+        "complete": 12,
+        "hits": 13,
+        "refusals": 6
+      }
+    },
+    "source": "pilot/results-search-matrix.json"
+  },
+  "errors": []
+}

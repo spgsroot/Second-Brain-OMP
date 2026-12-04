@@ -1,0 +1,14 @@
+{
+  "name": "ontoship-rust",
+  "owner": {
+    "name": "Valera Kovalskii"
+  },
+  "description": "Local Rust port of OntoShip: ontology-driven docs + spec-driven dev-flow for Claude Code.",
+  "plugins": [
+    {
+      "name": "gitmark",
+      "source": ".",
+      "description": "Rust GitMark knowledge base: FTS5 search (bm25 + trigram/fuzzy), HTML+graph generation, code-ontology linter."
+    }
+  ]
+}

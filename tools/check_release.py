@@ -29,51 +29,120 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
+# Claude Code command, skill and manifest layer shipped with the Rust CLI.
+PLUGIN_LAYER = frozenset(
+    {
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        "commands/kb.md",
+        "commands/kb-map.md",
+        "commands/doc.md",
+        "commands/onto-doc.md",
+        "commands/ship.md",
+        "skills/kb-search/SKILL.md",
+        "skills/kb-curate/SKILL.md",
+        "skills/kb-curate/ontology.md",
+        "skills/dev-flow/SKILL.md",
+    }
+)
+
 # The exact npm payload. package.json/README are always included by npm, the
-# rest must be listed by package.json "files". Optional files are included iff
-# they exist in the reviewed source tree.
-BASE_DIST = frozenset(
+# rest must be listed by package.json "files". Every entry is an explicitly
+# reviewed production file: no directory wildcards, tests or oracle snapshots.
+BASE_DIST = PLUGIN_LAYER | frozenset(
     {
         "package.json",
         "README.md",
         "README.en.md",
         "THIRD_PARTY_NOTICES",
         "LICENSE",
-        "setup.ts",
-        "privacy.ts",
-        "observations.ts",
         "launch",
-        "binding.ts",
-        "contracts.ts",
+        "rpc.ts",
         "extension.ts",
+        "kb.ts",
+        "binding.ts",
+        "setup.ts",
         "journal.ts",
         "journal-cli.ts",
-        "kb.ts",
+        "contracts.ts",
         "native/Cargo.toml",
         "native/Cargo.lock",
+        "native/src/lib.rs",
         "native/src/main.rs",
-        "native/src/model.rs",
-        "native/src/policy.rs",
+        "native/src/gitmark.rs",
+        "native/src/engine.rs",
         "native/src/rank.rs",
+        "native/src/policy.rs",
+        "native/src/model.rs",
+        "native/src/metadata.rs",
+        "native/src/packet.rs",
+        "native/src/journal.rs",
+        "native/src/host.rs",
+        "native/src/runtime.rs",
+        "native/src/cli.rs",
+        "native/src/cli/args.rs",
+        "native/src/cli/attrs.rs",
+        "native/src/cli/doc.rs",
+        "native/src/cli/health.rs",
+        "native/src/cli/json.rs",
+        "native/src/cli/lint.rs",
+        "native/src/cli/map.rs",
+        "native/src/cli/map_template.rs",
+        "native/src/cli/query.rs",
+        "native/src/cli/search.rs",
+        "native/src/cli/secrets.rs",
+        "native/src/cli/serve.rs",
+        "native/src/cli/stat.rs",
+        "native/src/cli/toc.rs",
+        "native/src/cli/util.rs",
     }
 )
-OPTIONAL_DIST = ("USAGE.md",)
 
-# Everything Git is allowed to publish from this package. Tests, fixtures and
-# the checker itself stay in the repository but never in the npm payload.
+# Everything Git is allowed to publish from this package. Tests, fixtures,
+# pinned upstream reference data and the checker itself stay in the repository
+# but never in the npm payload.
 REQUIRED_SOURCE = BASE_DIST | frozenset(
     {
-        "binding.test.ts",
-        "privacy.test.ts",
-        "observations.test.ts",
-        "setup.test.ts",
-        "tools/handoff-eval.ts",
+        ".gitignore",
         ".github/workflows/test.yml",
+        "bench/README.md",
+        "bench/baselines/kb_adapter.ts",
+        "bench/baselines/kb_worker.py",
+        "bench/matrix/pinned.ts",
+        "bench/scale/generator.ts",
+        "bench/gitmark/worker.py",
+        "bench/perf/compare.ts",
+        "bench/perf/compare.test.ts",
+        "bench/perf/lib.ts",
+        "bench/perf/lib.test.ts",
+        "bench/perf/new-protocol.test.ts",
+        "bench/perf/profile_gitmark.py",
+        "bench/perf/EVIDENCE.md",
+        "bench/perf/acceptance-warm-1000.json",
+        "bench/perf/final-1000.json",
+        "bench/perf/final-acceptance-1000.json",
+        "bench/perf/final-clean-acceptance-1000.json",
+        "bench/perf/final-verified-1000.json",
+        "binding.test.ts",
+        "setup.test.ts",
         "journal.test.ts",
         "journal.race-worker.ts",
         "kb.test.ts",
+        "rpc.test.ts",
+        "extension.test.ts",
         "native/.gitignore",
+        "native/tests/cli_diagnostics.rs",
+        "native/tests/cli_lint.rs",
+        "native/tests/cli_misc.rs",
+        "native/tests/cli_query.rs",
+        "native/tests/cli_resource.rs",
+        "native/tests/cli_search.rs",
+        "native/tests/cli_serve.rs",
+        "native/tests/cli_support/mod.rs",
+        "native/tests/engine.rs",
+        "native/tests/journal_contract.rs",
         "native/tests/rpc.rs",
+        "native/tests/runtime_contract.rs",
         "native/tests/fixtures/active.md",
         "native/tests/fixtures/duplicate-keys.md",
         "native/tests/fixtures/forget.md",
@@ -81,12 +150,58 @@ REQUIRED_SOURCE = BASE_DIST | frozenset(
         "native/tests/fixtures/placeholders.md",
         "native/tests/fixtures/secret.md",
         "tools/check_release.py",
+        "tools/handoff-eval.ts",
+        "tools/test_check_release.py",
+        "tools/upstream/ontoship/LICENSE",
+        "tools/upstream/ontoship/PROVENANCE.md",
+        "tools/upstream/ontoship/README.md",
+        "tools/upstream/ontoship/SKILL.md",
+        "tools/upstream/ontoship/bench/README.md",
+        "tools/upstream/ontoship/bench/kbbench.py",
+        "tools/upstream/ontoship/docs/reference/commands.md",
+        "tools/upstream/ontoship/gitmark.py",
+        "tools/upstream/ontoship/tests/test_gitmark.py",
+        "tools/upstream/second-brain-journal/PROVENANCE.md",
+        "tools/upstream/second-brain-journal/binding.ts",
+        "tools/upstream/second-brain-journal/contracts.ts",
+        "tools/upstream/second-brain-journal/journal-cli.ts",
+        "tools/upstream/second-brain-journal/journal.race-worker.ts",
+        "tools/upstream/second-brain-journal/journal.test.ts",
+        "tools/upstream/second-brain-journal/journal.ts",
+        "tools/upstream/second-brain-journal/kb.ts",
     }
 )
-OPTIONAL_SOURCE = frozenset({".gitignore", "USAGE.md", "tools/test_check_release.py"})
-ALLOWED_SOURCE = REQUIRED_SOURCE | OPTIONAL_SOURCE
-# Retired rc.6 files: scan these exact historical blobs, never allow them in the current package.
-RETIRED_BLOBS = {"review.ts": b"757ba0be13ad453f0582adcfdd1e03bb6ec08834", "review.test.ts": b"2ed4d94a19d24b91c6b34fd418131a380b77127f"}
+ALLOWED_SOURCE = REQUIRED_SOURCE
+# Retired source paths: only these exact historical blobs are tolerated in
+# reachable Git history; none of the paths may reappear in the current tree.
+RETIRED_BLOBS = {
+    "review.ts": frozenset({b"757ba0be13ad453f0582adcfdd1e03bb6ec08834"}),
+    "review.test.ts": frozenset({b"2ed4d94a19d24b91c6b34fd418131a380b77127f"}),
+    "privacy.ts": frozenset(
+        {
+            b"dc4c52e0171c3400018ba6c9f98f38abfc243266",
+            b"bd05c14eb1fd83039addc4a49b006df01515307e",
+        }
+    ),
+    "privacy.test.ts": frozenset(
+        {
+            b"49e69856f0275e02643d2e637d774ad8282a5435",
+            b"6c491c499411a9f6e3b4248b8e448e127f06679a",
+        }
+    ),
+    "observations.ts": frozenset(
+        {
+            b"e3e6cd3b020330a303266a0756811dd95240c5df",
+            b"66f15dd9f471b03363dd1bf376751cba607d8d09",
+        }
+    ),
+    "observations.test.ts": frozenset(
+        {
+            b"b70608b3fea0c47ae3b634157ddd7a8f70feba70",
+            b"c7401d5decee74f754cd7342034655e3afeb7cb8",
+        }
+    ),
+}
 
 # Public/generic detector shapes only. No private dictionary is embedded here.
 SECRET_PATTERNS = (
@@ -149,6 +264,27 @@ SECRET_EXEMPTIONS = frozenset(
         ("native/src/policy.rs", "url-credentials", "a84d1eab9d2bb73f2e6e3e8458d3425dc42df866cff12923e761501fee71f30a"),
         ("native/tests/fixtures/secret.md", "credential-assignment", "25f94a2a5c7fbaf499c665bc73d67c1c87e496da8985131633ee0a95819db2e8"),
         ("kb.test.ts", "credential-assignment", "25f94a2a5c7fbaf499c665bc73d67c1c87e496da8985131633ee0a95819db2e8"),
+        # Reviewed synthetic fixtures and detector self-tests. Exact token
+        # hashes only: any other value on the same line still fails.
+        ("native/src/host.rs", "credential-assignment", "55f1a32182dc7ec1f8cf7d22b7acc0f18543a9aabcb81b1c1c81e664c81e3bfb"),
+        ("native/src/host.rs", "url-credentials", "7dd4b5bc3a90e8be7a435b62f6d1ca22353dd585f785b1aec0e0bd623fb6daa0"),
+        ("native/tests/cli_misc.rs", "credential-assignment", "4724296434e0663fe242f046765d7c2ad2be550a76aaade945e67227744aae3e"),
+        ("native/tests/cli_misc.rs", "openai-key", "3193831645bd691450f50c575c8f3019bcd83b9be8448321f223ef36671e03c5"),
+        ("native/tests/cli_misc.rs", "aws-access-key", "457643f44d19aed85fd756aa50cc0cd6b57376d4e8f5a72f9f85972a522002a3"),
+        ("native/tests/cli_misc.rs", "url-credentials", "f3294458bdd37d8f0e4a35391a96612bc515e850cfdc34f5fbb87158af862f5a"),
+        ("native/tests/cli_misc.rs", "github-token", "ba94fef946060f5e556722d1f1f4e5e6de65a57de8a3f830c8f130b58031e523"),
+        ("native/tests/runtime_contract.rs", "credential-assignment", "88a756b2066316c18364cc0b7333bd404aaf7538a11a8156b7080b7a8c205a53"),
+        ("kb.test.ts", "credential-assignment", "55f1a32182dc7ec1f8cf7d22b7acc0f18543a9aabcb81b1c1c81e664c81e3bfb"),
+    }
+)
+
+# Reviewed loopback/test paths and upstream fixture text. Exact matched-token
+# hashes only; a new local path or endpoint still fails.
+PRIVATE_EXEMPTIONS = frozenset(
+    {
+        ("native/src/cli/serve.rs", "local-endpoint", "9deeb77a1ebfc7b923b68a5d20b9f86483188dc9630bdf57c2c828f0ebcecf65"),
+        ("native/src/engine.rs", "home-path", "e837c64501261ea2ef191c4c2fae392283b0b5f7816c39f003816a7c20e123d3"),
+        ("tools/upstream/ontoship/gitmark.py", "local-endpoint", "9deeb77a1ebfc7b923b68a5d20b9f86483188dc9630bdf57c2c828f0ebcecf65"),
     }
 )
 
@@ -293,7 +429,13 @@ def _scan_text(rel, data, literals, violations, prefix):
                     )
                 )
         for name, pattern in PRIVATE_PATTERNS:
-            if pattern.search(line):
+            matches = [
+                match
+                for match in pattern.finditer(line)
+                if (rel, name, _digest(match.group(0).encode("utf-8")))
+                not in PRIVATE_EXEMPTIONS
+            ]
+            if matches:
                 violations.append(
                     "{}: {}: line {}: local/private value ({})".format(
                         prefix, label, number, name
@@ -434,12 +576,8 @@ def _audit_source(root, literals):
     return paths, violations
 
 
-def _expected_dist(root, source_paths):
-    expected = set(BASE_DIST)
-    for rel in OPTIONAL_DIST:
-        if rel in source_paths and (root / rel).is_file():
-            expected.add(rel)
-    return expected
+def _expected_dist():
+    return set(BASE_DIST)
 
 
 def _run_npm_pack(root):
@@ -484,9 +622,9 @@ def _run_npm_pack(root):
         return filename, data
 
 
-def _audit_archive(root, blob, source_paths, literals):
+def _audit_archive(root, blob, literals):
     violations = []
-    expected = _expected_dist(root, source_paths)
+    expected = _expected_dist()
     actual = set()
     collected = {}
     normalized = {}
@@ -774,7 +912,7 @@ def _audit_git_history(root, literals):
                 continue
             if _denylist_hit(path, literals):
                 violations.append("history: filename: private-denylist hit")
-            if path not in ALLOWED_SOURCE and RETIRED_BLOBS.get(path) != object_oid:
+            if path not in ALLOWED_SOURCE and object_oid not in RETIRED_BLOBS.get(path, ()):
                 violations.append(
                     "history: unexpected path: {}".format(_display(path, literals))
                 )
@@ -855,7 +993,7 @@ def main(argv=None):
             violations.append("archive: {}".format(exc))
             filename, blob = None, None
         if blob is not None:
-            violations.extend(_audit_archive(root, blob, source_set, literals))
+            violations.extend(_audit_archive(root, blob, literals))
         if args.git_history:
             try:
                 violations.extend(_audit_git_history(root, literals))

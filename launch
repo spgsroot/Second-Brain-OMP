@@ -1,8 +1,8 @@
 #!/bin/sh
-# Run from the worktree authorized by the operator. Do not change OMP's cwd or profile.
+# Run in the project using its shared memory configuration.
 set -eu
 package=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-: "${OMP_BRAIN_BINDING:?Set OMP_BRAIN_BINDING to your private binding.json}"
+: "${OMP_BRAIN_BINDING:?Set OMP_BRAIN_BINDING to your project memory configuration}"
 if [ ! -x "$package/native/target/release/brain-kb-worker" ]; then
   printf 'Build the Rust worker first: cargo build --locked --release --manifest-path "%s/native/Cargo.toml"\n' "$package" >&2
   exit 1

@@ -4,10 +4,16 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Project-scoped evidence search and recoverable task checkpoints for OMP",
+  "description": "Shared project memory for OMP: Rust search, journal and GitMark CLI with thin TypeScript adapters",
   "files": [
-    "README.md", "README.en.md", "LICENSE", "THIRD_PARTY_NOTICES", "launch", "setup.ts", "privacy.ts", "observations.ts", "binding.ts", "contracts.ts", "extension.ts", "journal.ts", "journal-cli.ts", "kb.ts",
-    "native/Cargo.toml", "native/Cargo.lock", "native/src/main.rs", "native/src/model.rs", "native/src/policy.rs", "native/src/rank.rs"
+    "README.md", "README.en.md", "LICENSE", "THIRD_PARTY_NOTICES", "launch",
+    "rpc.ts", "extension.ts", "kb.ts", "binding.ts", "setup.ts", "journal.ts", "journal-cli.ts", "contracts.ts",
+    ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json",
+    "commands/kb.md", "commands/kb-map.md", "commands/doc.md", "commands/onto-doc.md", "commands/ship.md",
+    "skills/kb-search/SKILL.md", "skills/kb-curate/SKILL.md", "skills/kb-curate/ontology.md", "skills/dev-flow/SKILL.md",
+    "native/Cargo.toml", "native/Cargo.lock",
+    "native/src/lib.rs", "native/src/main.rs", "native/src/gitmark.rs", "native/src/engine.rs", "native/src/rank.rs", "native/src/policy.rs", "native/src/model.rs", "native/src/metadata.rs", "native/src/packet.rs", "native/src/journal.rs", "native/src/host.rs", "native/src/runtime.rs", "native/src/cli.rs",
+    "native/src/cli/args.rs", "native/src/cli/attrs.rs", "native/src/cli/doc.rs", "native/src/cli/health.rs", "native/src/cli/json.rs", "native/src/cli/lint.rs", "native/src/cli/map.rs", "native/src/cli/map_template.rs", "native/src/cli/query.rs", "native/src/cli/search.rs", "native/src/cli/secrets.rs", "native/src/cli/serve.rs", "native/src/cli/stat.rs", "native/src/cli/toc.rs", "native/src/cli/util.rs"
   ],
   "pi": {"extensions": ["./extension.ts"]}
 }

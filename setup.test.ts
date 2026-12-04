@@ -1,20 +1,45 @@
 import {test,expect} from 'bun:test';
 import {spawnSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,readFileSync,writeFileSync,realpathSync,rmSync,statSync,symlinkSync} from 'node:fs';
-import {join} from 'node:path';import {tmpdir} from 'node:os';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 const cli=fileURLToPath(new URL('./setup.ts',import.meta.url));
-test('operator approves reviewed bytes, revokes a missing file, never overwrites an unrelated loader',()=>{
+test('init writes a binding without files, keeps the loader and state, and has no approval commands',()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'brain-install-'))),work=join(root,'work'),kb=join(root,'notes');
-  for(const p of [work,kb])mkdirSync(p);
-  const run=(cmd:string,...args:string[])=>spawnSync(process.execPath,[cli,cmd,work,...args],{env:{...process.env,HOME:root},encoding:'utf8'});
+  for(const p of [work,kb]) mkdirSync(p);
+  const run=(...args:string[])=>spawnSync(process.execPath,[cli,...args],{env:{...process.env,HOME:root},encoding:'utf8'});
   try{
-    const init=run('init',kb,'--memory');expect(init.status).toBe(0);const policy=init.stdout.trim();const b=()=>JSON.parse(readFileSync(policy,'utf8'));
-    expect(b().files).toEqual({});expect(b().conversationMemory).toBe(true);expect(statSync(policy).mode&0o777).toBe(0o600);expect(run('init',kb).status).toBe(1);
-    const note=join(kb,'run.md');writeFileSync(note,'Rev one');const sha=run('review','run.md').stdout.trim().split(' ').at(-1)!;
-    writeFileSync(note,'Rev two');expect(run('approve','run.md',sha).status).toBe(1);const next=run('review','run.md').stdout.trim().split(' ').at(-1)!;
-    expect(run('approve','run.md',next).status).toBe(0);expect(b().files).toEqual({'run.md':next});symlinkSync('run.md',join(kb,'link.md'));expect(run('approve','link.md',next).status).toBe(1);
-    rmSync(note);expect(run('revoke','run.md').status).toBe(0);expect(b().files).toEqual({});
-    rmSync(policy);const loader=join(work,'.omp','extensions','second-brain.ts');writeFileSync(loader,'unrelated');expect(run('init',kb).status).toBe(1);expect(readFileSync(loader,'utf8')).toBe('unrelated');
+    const init=run('init',work,kb,'--memory');expect(init.status).toBe(0);
+    const configPath=init.stdout.trim();
+    const first=JSON.parse(readFileSync(configPath,'utf8'));
+    expect(Object.hasOwn(first,'files')).toBe(false);
+    expect(first.files).toBeUndefined();
+    expect(first.conversationMemory).toBe(true);
+    expect(first.worktrees).toEqual([work]);
+    expect(first.kbRoot).toBe(kb);
+    expect(statSync(configPath).mode&0o777).toBe(0o600);
+    expect(statSync(first.stateDir).mode&0o777).toBe(0o700);
+
+    const loader=join(work,'.omp','extensions','second-brain.ts');
+    expect(existsSync(loader)).toBe(true);
+    expect(statSync(loader).mode&0o777).toBe(0o600);
+
+    const before=readFileSync(configPath,'utf8');
+    const again=run('init',work,kb,'--memory');
+    expect(again.status).toBe(1);
+    expect(readFileSync(configPath,'utf8')).toBe(before);
+    expect(existsSync(first.stateDir)).toBe(true);
+
+    // The host CLI has no approve/revoke commands; setup must reject one.
+    expect(run('approve',work,'run.md','0'.repeat(64)).status).toBe(1);
+
+    rmSync(configPath);
+    writeFileSync(loader,'unrelated');
+    const blocked=run('init',work,kb,'--memory');
+    expect(blocked.status).toBe(1);
+    expect(readFileSync(loader,'utf8')).toBe('unrelated');
+    expect(existsSync(configPath)).toBe(false);
+    expect(existsSync(first.stateDir)).toBe(true);
   }finally{rmSync(root,{recursive:true,force:true});}
 });

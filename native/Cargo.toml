@@ -4,16 +4,27 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "brain_kb_worker"
+path = "src/lib.rs"
+
 [[bin]]
 name = "brain-kb-worker"
 path = "src/main.rs"
 
+[[bin]]
+name = "gitmark"
+path = "src/gitmark.rs"
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 libc = "0.2"
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 regex = "1"
+saphyr-parser = { version = "0.4", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 sha2 = "0.10"
+unicode-normalization = "0.1"
