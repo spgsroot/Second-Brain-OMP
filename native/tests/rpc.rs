@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -16,7 +17,7 @@ struct Dir {
 
 impl Dir {
     fn new(prefix: &str) -> Self {
-        let base = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+        let base = brain_kb_worker::canonical_path(&std::env::temp_dir()).expect("temp dir");
         loop {
             let name = format!(
                 "{prefix}{}-{}",
@@ -26,6 +27,7 @@ impl Dir {
             let path = base.join(name);
             match fs::create_dir(&path) {
                 Ok(()) => {
+                    #[cfg(unix)]
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
                         .expect("private dir");
                     return Self { path };
@@ -384,6 +386,7 @@ fn invalid_limits_queries_and_duplicate_open_are_rejected() {
 }
 
 #[test]
+#[cfg(unix)]
 fn symlinked_root_is_rejected() {
     let root = Dir::new("kb-root-");
     let temp = Dir::new("brain-kb-");
@@ -429,7 +432,8 @@ fn non_utf8_sources_are_skipped_by_index_and_read_returns_storage_error() {
 #[test]
 fn renamed_root_is_refused_for_search_and_read() {
     let root = Dir::new("kb-root-");
-    let index = index_path(&root.path);
+    let index_dir = Dir::new("kb-root-index-");
+    let index = index_dir.path.join("index.db");
     let text = note("status: active", "# Note\n\nsaffron");
     write(&root.path, "note.md", &text);
     let revision = sha(text.as_bytes());

@@ -127,7 +127,7 @@ fn resolve_root(root: Option<PathBuf>) -> Result<PathBuf> {
             } else {
                 cwd.join(path)
             };
-            Ok(std::fs::canonicalize(&start)
+            Ok(crate::canonical_path(&start)
                 .unwrap_or_else(|_| std::path::absolute(&start).unwrap_or(start)))
         }
         None => Ok(doc::repo_root(&cwd)),

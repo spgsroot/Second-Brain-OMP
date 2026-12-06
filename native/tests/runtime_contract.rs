@@ -1,7 +1,10 @@
-use brain_kb_worker::host::{self, Binding};
+#[cfg(unix)]
+use brain_kb_worker::host;
+use brain_kb_worker::host::Binding;
 use brain_kb_worker::runtime::{uuid, Runtime};
 use serde_json::{json, Value};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 
@@ -13,11 +16,12 @@ impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("brain-runtime-{}", uuid().unwrap()));
         fs::create_dir(&root).unwrap();
-        let root = fs::canonicalize(root).unwrap();
+        let root = brain_kb_worker::canonical_path(&root).unwrap();
         let kb = root.join("notes");
         let state = root.join("state");
         fs::create_dir(&kb).unwrap();
         fs::create_dir(&state).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         Self {
             root,
@@ -225,6 +229,7 @@ fn host_receipt_is_session_local_and_unknown_outcomes_cannot_be_promoted() {
 }
 
 #[test]
+#[cfg(unix)]
 fn source_observations_do_not_claim_symlinks_or_outside_files_as_project_evidence() {
     let fixture = Fixture::new();
     fs::write(fixture.root.join("parser.rs"), "fn parse() {}\n").unwrap();

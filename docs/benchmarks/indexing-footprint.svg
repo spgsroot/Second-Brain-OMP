@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="610" viewBox="0 0 1200 610" role="img" aria-label="Second Brain — Indexing Throughput &amp; Resource Footprint">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="blueArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#58a6ff" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="cyanArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#39c5cf" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#39c5cf" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="purpleArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#bc8cff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#bc8cff" stop-opacity="0.01"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="610" rx="14" fill="url(#bgGrad)"/>
+  <rect x="0.5" y="0.5" width="1199" height="609" rx="14" fill="none" stroke="#30363d"/>
+  <text x="32" y="40" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Second Brain — Indexing Throughput &amp; Resource Footprint</text>
+  <text x="32" y="62" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13">Full index build time, authoritative refresh cost, SQLite storage amplification, and worker peak RAM (100 → 20,000 records)</text>
+  <rect x="920" y="20" width="248" height="44" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="934" y="38" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11" font-weight="600">AMD Ryzen 7 9700X (8C/16T)</text>
+  <text x="934" y="54" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10.5">31.1 GiB RAM · NVMe · Win11 · Rust</text>
+<rect x="32" y="80" width="272" height="58" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="32" y="80" width="4" height="58" rx="2" fill="#3fb950"/>
+<text x="48" y="102" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Mean Index Throughput</text>
+<text x="48" y="126" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="18" font-weight="700">1,892 docs/s</text>
+<rect x="320" y="80" width="272" height="58" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="320" y="80" width="4" height="58" rx="2" fill="#58a6ff"/>
+<text x="336" y="102" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">20k Docs / 200k Sec Index</text>
+<text x="336" y="126" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="18" font-weight="700">11.04 s</text>
+<rect x="608" y="80" width="272" height="58" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="608" y="80" width="4" height="58" rx="2" fill="#39c5cf"/>
+<text x="624" y="102" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Worker Peak RAM (20k)</text>
+<text x="624" y="126" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="18" font-weight="700">103.1 MiB</text>
+<rect x="896" y="80" width="272" height="58" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="896" y="80" width="4" height="58" rx="2" fill="#f0883e"/>
+<text x="912" y="102" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Index / Journal DB (20k)</text>
+<text x="912" y="126" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="18" font-weight="700">612 / 26.8 MiB</text>
+<rect x="32" y="158" width="560" height="412" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="52" y="186" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Build, Refresh &amp; Bulk Load Time (seconds)</text>
+<text x="52" y="204" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Linear O(N) scaling · Warm index reopen stays constant at 3.8–4.5 ms</text>
+<line x1="88" y1="500.0" x2="568" y2="500.0" stroke="#21262d" stroke-width="1"/>
+<text x="78" y="504.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">0s</text>
+<line x1="88" y1="433.5" x2="568" y2="433.5" stroke="#21262d" stroke-width="1"/>
+<text x="78" y="437.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">4s</text>
+<line x1="88" y1="367.0" x2="568" y2="367.0" stroke="#21262d" stroke-width="1"/>
+<text x="78" y="371.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">8s</text>
+<line x1="88" y1="300.5" x2="568" y2="300.5" stroke="#21262d" stroke-width="1"/>
+<text x="78" y="304.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">12s</text>
+<line x1="88" y1="234.0" x2="568" y2="234.0" stroke="#21262d" stroke-width="1"/>
+<text x="78" y="238.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">16s</text>
+<rect x="98.0" y="499.2" width="18" height="2.0" rx="3" fill="#58a6ff"/>
+<rect x="119.0" y="499.6" width="18" height="2.0" rx="3" fill="#d29922"/>
+<rect x="140.0" y="498.5" width="18" height="2.0" rx="3" fill="#bc8cff"/>
+<text x="128.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">100</text>
+<text x="128.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">2198 d/s</text>
+<rect x="178.0" y="490.2" width="18" height="9.8" rx="3" fill="#58a6ff"/>
+<rect x="199.0" y="496.0" width="18" height="4.0" rx="3" fill="#d29922"/>
+<rect x="220.0" y="486.5" width="18" height="13.5" rx="3" fill="#bc8cff"/>
+<text x="187.0" y="485.2" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">0.6</text>
+<text x="229.0" y="481.5" text-anchor="middle" fill="#bc8cff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">0.8</text>
+<text x="208.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">1k</text>
+<text x="208.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">1702 d/s</text>
+<rect x="258.0" y="457.1" width="18" height="42.9" rx="3" fill="#58a6ff"/>
+<rect x="279.0" y="480.7" width="18" height="19.3" rx="3" fill="#d29922"/>
+<rect x="300.0" y="439.7" width="18" height="60.3" rx="3" fill="#bc8cff"/>
+<text x="267.0" y="452.1" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">2.6</text>
+<text x="288.0" y="475.7" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">1.2</text>
+<text x="309.0" y="434.7" text-anchor="middle" fill="#bc8cff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">3.6</text>
+<text x="288.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">5k</text>
+<text x="288.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">1936 d/s</text>
+<rect x="338.0" y="412.2" width="18" height="87.8" rx="3" fill="#58a6ff"/>
+<rect x="359.0" y="460.7" width="18" height="39.3" rx="3" fill="#d29922"/>
+<rect x="380.0" y="354.0" width="18" height="146.0" rx="3" fill="#bc8cff"/>
+<text x="347.0" y="407.2" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">5.3</text>
+<text x="368.0" y="455.7" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">2.4</text>
+<text x="389.0" y="349.0" text-anchor="middle" fill="#bc8cff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">8.8</text>
+<text x="368.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">10k</text>
+<text x="368.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">1894 d/s</text>
+<rect x="418.0" y="362.1" width="18" height="137.9" rx="3" fill="#58a6ff"/>
+<rect x="439.0" y="440.4" width="18" height="59.6" rx="3" fill="#d29922"/>
+<rect x="460.0" y="297.5" width="18" height="202.5" rx="3" fill="#bc8cff"/>
+<text x="427.0" y="357.1" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">8.3</text>
+<text x="448.0" y="435.4" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">3.6</text>
+<text x="469.0" y="292.5" text-anchor="middle" fill="#bc8cff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">12.2</text>
+<text x="448.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">15k</text>
+<text x="448.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">1809 d/s</text>
+<rect x="498.0" y="316.5" width="18" height="183.5" rx="3" fill="#58a6ff"/>
+<rect x="519.0" y="420.2" width="18" height="79.8" rx="3" fill="#d29922"/>
+<rect x="540.0" y="251.1" width="18" height="248.9" rx="3" fill="#bc8cff"/>
+<text x="507.0" y="311.5" text-anchor="middle" fill="#58a6ff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">11.0</text>
+<text x="528.0" y="415.2" text-anchor="middle" fill="#d29922" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">4.8</text>
+<text x="549.0" y="246.1" text-anchor="middle" fill="#bc8cff" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9.5">15.0</text>
+<text x="528.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">20k</text>
+<text x="528.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">1812 d/s</text>
+<rect x="52" y="542" width="12" height="12" rx="3" fill="#58a6ff"/>
+<text x="70" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">KB Full Index</text>
+<rect x="234" y="542" width="12" height="12" rx="3" fill="#d29922"/>
+<text x="252" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Authoritative Refresh (1 edit)</text>
+<rect x="416" y="542" width="12" height="12" rx="3" fill="#bc8cff"/>
+<text x="434" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Journal Bulk Insert (N)</text>
+<rect x="608" y="158" width="560" height="412" rx="10" fill="#161b22" stroke="#30363d"/>
+<text x="628" y="186" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Disk &amp; Memory Footprint (MiB)</text>
+<text x="628" y="204" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">KB index ~20× raw Markdown (due to FTS5 + trigram) · Worker RAM stays &lt;105 MiB</text>
+<line x1="672" y1="500.0" x2="1140" y2="500.0" stroke="#21262d" stroke-width="1"/>
+<text x="662" y="504.0" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">0</text>
+<line x1="672" y1="438.6" x2="1140" y2="438.6" stroke="#21262d" stroke-width="1"/>
+<text x="662" y="442.6" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">150</text>
+<line x1="672" y1="377.2" x2="1140" y2="377.2" stroke="#21262d" stroke-width="1"/>
+<text x="662" y="381.2" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">300</text>
+<line x1="672" y1="315.8" x2="1140" y2="315.8" stroke="#21262d" stroke-width="1"/>
+<text x="662" y="319.8" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">450</text>
+<line x1="672" y1="254.5" x2="1140" y2="254.5" stroke="#21262d" stroke-width="1"/>
+<text x="662" y="258.5" text-anchor="end" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11">600</text>
+<path d="M 672.0 500.0 L 672.0 494.8 L 765.6 492.5 L 859.2 484.4 L 952.8 475.8 L 1046.4 467.1 L 1140.0 457.8 L 1140.0 500.0 Z" fill="url(#cyanArea)"/>
+<polyline fill="none" stroke="#f0883e" stroke-width="2.6" points="672.0,499.3 765.6,484.6 859.2,434.5 952.8,373.1 1046.4,309.7 1140.0,249.4"/>
+<polyline fill="none" stroke="#39c5cf" stroke-width="2.6" points="672.0,494.8 765.6,492.5 859.2,484.4 952.8,475.8 1046.4,467.1 1140.0,457.8"/>
+<polyline fill="none" stroke="#3fb950" stroke-width="2" stroke-dasharray="5,3" points="672.0,499.9 765.6,499.4 859.2,497.0 952.8,494.0 1046.4,491.0 1140.0,488.0"/>
+<polyline fill="none" stroke="#bc8cff" stroke-width="2" stroke-dasharray="3,3" points="672.0,498.3 765.6,497.9 859.2,496.0 952.8,493.7 1046.4,491.4 1140.0,489.0"/>
+<text x="672.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">100</text>
+<text x="672.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">0.1M md</text>
+<circle cx="672.0" cy="499.3" r="4" fill="#f0883e" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="672.0" cy="494.8" r="4" fill="#39c5cf" stroke="#0d1117" stroke-width="1.5"/>
+<text x="765.6" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">1k</text>
+<text x="765.6" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">1.4M md</text>
+<circle cx="765.6" cy="484.6" r="4" fill="#f0883e" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="765.6" cy="492.5" r="4" fill="#39c5cf" stroke="#0d1117" stroke-width="1.5"/>
+<text x="765.6" y="474.6" text-anchor="middle" fill="#f0883e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10" font-weight="600">38M</text>
+<text x="765.6" y="507.5" text-anchor="middle" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10">18M</text>
+<text x="859.2" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">5k</text>
+<text x="859.2" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">7.4M md</text>
+<circle cx="859.2" cy="434.5" r="4" fill="#f0883e" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="859.2" cy="484.4" r="4" fill="#39c5cf" stroke="#0d1117" stroke-width="1.5"/>
+<text x="859.2" y="424.5" text-anchor="middle" fill="#f0883e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10" font-weight="600">160M</text>
+<text x="859.2" y="475.4" text-anchor="middle" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10">38M</text>
+<text x="952.8" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">10k</text>
+<text x="952.8" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">14.7M md</text>
+<circle cx="952.8" cy="373.1" r="4" fill="#f0883e" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="952.8" cy="475.8" r="4" fill="#39c5cf" stroke="#0d1117" stroke-width="1.5"/>
+<text x="952.8" y="363.1" text-anchor="middle" fill="#f0883e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10" font-weight="600">310M</text>
+<text x="952.8" y="466.8" text-anchor="middle" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10">59M</text>
+<text x="1046.4" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">15k</text>
+<text x="1046.4" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">21.9M md</text>
+<circle cx="1046.4" cy="309.7" r="4" fill="#f0883e" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1046.4" cy="467.1" r="4" fill="#39c5cf" stroke="#0d1117" stroke-width="1.5"/>
+<text x="1046.4" y="299.7" text-anchor="middle" fill="#f0883e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10" font-weight="600">465M</text>
+<text x="1046.4" y="458.1" text-anchor="middle" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10">80M</text>
+<text x="1140.0" y="520" text-anchor="middle" fill="#e6edf3" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="11.5">20k</text>
+<text x="1140.0" y="534" text-anchor="middle" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="9">29.3M md</text>
+<circle cx="1140.0" cy="249.4" r="4" fill="#f0883e" stroke="#0d1117" stroke-width="1.5"/>
+<circle cx="1140.0" cy="457.8" r="4" fill="#39c5cf" stroke="#0d1117" stroke-width="1.5"/>
+<text x="1140.0" y="239.4" text-anchor="middle" fill="#f0883e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10" font-weight="600">612M</text>
+<text x="1140.0" y="448.8" text-anchor="middle" fill="#39c5cf" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10">103M</text>
+<line x1="628" y1="548" x2="646" y2="548" stroke="#f0883e" stroke-width="2.5" />
+<text x="652" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">KB Index DB</text>
+<line x1="762" y1="548" x2="780" y2="548" stroke="#39c5cf" stroke-width="2.5" />
+<text x="786" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Worker Peak RAM</text>
+<line x1="896" y1="548" x2="914" y2="548" stroke="#3fb950" stroke-width="2.5" stroke-dasharray="5,3"/>
+<text x="920" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Raw Markdown</text>
+<line x1="1030" y1="548" x2="1048" y2="548" stroke="#bc8cff" stroke-width="2.5" stroke-dasharray="3,3"/>
+<text x="1054" y="552" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Journal DB</text>
+<text x="32" y="596" fill="#8b949e" font-family="'JetBrains Mono', 'Fira Code', Consolas, monospace" font-size="10.5">Measured with native/target/release/brain-kb-worker.exe &amp; gitmark.exe · No mock caches, real SQLite WAL + FTS5 + trigram.</text>
+</svg>

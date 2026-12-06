@@ -134,11 +134,12 @@ impl Engine {
             return Err(engine_err(INVALID, "index path must be absolute"));
         }
         let root = policy::Root::open(root).map_err(policy_error)?;
+        let index_path = crate::strip_verbatim(index_path.to_path_buf());
         if !index_path.exists() {
             return Ok(Self {
                 conn: None,
                 root,
-                index_path: index_path.to_path_buf(),
+                index_path,
                 ready: false,
                 stale_schema: false,
                 trigram: false,
@@ -148,7 +149,7 @@ impl Engine {
                 watch_fallback_at: None,
             });
         }
-        let conn = open_connection(index_path, BUSY_DEADLINE)?;
+        let conn = open_connection(&index_path, BUSY_DEADLINE)?;
         let ready = schema_ready(&conn).unwrap_or(false);
         let mut stale_schema = !ready;
         let mut trigram = false;
@@ -165,7 +166,7 @@ impl Engine {
         Ok(Self {
             conn: Some(conn),
             root,
-            index_path: index_path.to_path_buf(),
+            index_path,
             ready,
             stale_schema,
             trigram,
@@ -367,7 +368,8 @@ impl Engine {
         let mut dirty: Vec<String> = Vec::new();
         let mut full = false;
         for raw in paths {
-            let path = Path::new(raw);
+            let owned_path = crate::strip_verbatim(PathBuf::from(raw));
+            let path = owned_path.as_path();
             let rel = if path.is_absolute() {
                 match path.strip_prefix(self.root.path()) {
                     Ok(rel) => rel,
@@ -380,6 +382,10 @@ impl Engine {
                 full = true;
                 break;
             };
+            #[cfg(windows)]
+            let rel_owned = rel.replace('\\', "/");
+            #[cfg(windows)]
+            let rel = rel_owned.as_str();
             let rel = rel.strip_prefix("./").unwrap_or(rel);
             if rel.is_empty() || rel == "." {
                 full = true;
@@ -1829,7 +1835,7 @@ mod contention_tests {
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
-            let base = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+            let base = crate::canonical_path(&std::env::temp_dir()).expect("temp dir");
             loop {
                 let path = base.join(format!(
                     "{prefix}{}-{}",

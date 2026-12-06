@@ -34,11 +34,42 @@ pub struct Runtime {
 
 pub fn uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
-    // Supported hosts are macOS and Linux; randomness is obtained from the OS.
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    fill_os_random(&mut bytes)?;
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
     Ok(format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]))
+}
+
+#[cfg(unix)]
+fn fill_os_random(bytes: &mut [u8]) -> Result<()> {
+    fs::File::open("/dev/urandom")?.read_exact(bytes)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn fill_os_random(bytes: &mut [u8]) -> Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed: {status:#x}").into());
+    }
+    Ok(())
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
