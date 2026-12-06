@@ -55,7 +55,7 @@ pub fn nfc(text: &str) -> String {
 
 /// `repo_root`: nearest ancestor with a `.git` entry, else the start itself.
 pub fn repo_root(start: &Path) -> PathBuf {
-    let resolved = fs::canonicalize(start)
+    let resolved = crate::canonical_path(start)
         .unwrap_or_else(|_| std::path::absolute(start).unwrap_or_else(|_| start.to_path_buf()));
     let mut current = resolved.as_path();
     loop {

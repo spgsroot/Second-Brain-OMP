@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -207,7 +206,8 @@ fn index(
     if let Some(session) = session.as_mut() {
         if let Some(root) = object.get("root") {
             let root = root.as_str().ok_or_else(Fail::invalid)?;
-            let provided = fs::canonicalize(root).map_err(|_| Fail::storage())?;
+            let provided =
+                brain_kb_worker::canonical_path(Path::new(root)).map_err(|_| Fail::storage())?;
             let current = session
                 .engine
                 .as_ref()

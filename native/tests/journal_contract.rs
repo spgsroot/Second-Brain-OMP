@@ -10,6 +10,7 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 mod journal;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,13 +40,20 @@ fn temp_root() -> PathBuf {
     path
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 fn private_dir(path: &Path) {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).unwrap();
+    set_mode(path, 0o700);
 }
 
 fn state_dir(root: &Path) -> PathBuf {
@@ -112,13 +120,13 @@ fn install_log(source: &Path, state: &Path, project: &str) {
     let target = revocation_log_path(state, project).unwrap();
     private_dir(target.parent().unwrap());
     fs::copy(source, &target).unwrap();
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&target, 0o600);
 }
 
 fn empty_log(root: &Path) -> PathBuf {
     let path = root.join("empty.log");
     fs::write(&path, b"").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&path, 0o600);
     path
 }
 
@@ -906,7 +914,7 @@ fn log_path_failure_keeps_entry_live_and_recovers() {
         .put("task-1", "sess-1", put_value(0, "cp-1"), None)
         .unwrap();
     let log_path = revocation_log_path(&state, "proj-a").unwrap();
-    fs::DirBuilder::new().mode(0o700).create(&log_path).unwrap();
+    private_dir(&log_path);
     let error = journal
         .retract("task-1", "k", json!(1), "sess-1", "revoke-1")
         .unwrap_err();
@@ -922,7 +930,7 @@ fn log_path_failure_keeps_entry_live_and_recovers() {
     journal.close();
     fs::remove_dir_all(&log_path).unwrap();
     fs::write(&log_path, b"").unwrap();
-    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&log_path, 0o600);
     let reopened = Journal::open(&state, "proj-a").unwrap();
     assert_eq!(reopened.read("task-1", "k").unwrap().unwrap().version, 1);
     reopened.close();
@@ -945,7 +953,7 @@ fn log_ahead_of_database_is_reconciled_on_read() {
         revocation_line("proj-a", "task-1", "k", 1, "revoke-crash", at),
     )
     .unwrap();
-    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&log_path, 0o600);
 
     assert_eq!(journal.read("task-1", "k").unwrap(), None);
     assert_eq!(journal.requests().unwrap(), Vec::<String>::new());
@@ -981,7 +989,7 @@ fn old_database_with_newer_log_does_not_resurrect() {
     fs::copy(&backup_file, journal_path(&target, "proj-a").unwrap()).unwrap();
     let target_log = revocation_log_path(&target, "proj-a").unwrap();
     fs::copy(revocation_log_path(&state, "proj-a").unwrap(), &target_log).unwrap();
-    fs::set_permissions(&target_log, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&target_log, 0o600);
 
     let opened = Journal::open(&target, "proj-a").unwrap();
     assert_eq!(opened.read("task-1", "k").unwrap(), None);
@@ -1013,7 +1021,7 @@ fn revocation_log_tamper_is_rejected_on_reopen() {
     };
     log.replace_range(hash_start..hash_start + 1, replacement);
     fs::write(&log_path, log).unwrap();
-    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(&log_path, 0o600);
     let error = open_error(&state, "proj-a");
     assert_eq!(
         error_kind(&error),
@@ -1240,6 +1248,7 @@ fn export_integrity_and_claims_are_bounded_by_retraction() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
 fn bun_available() -> bool {
     Command::new("bun")
         .arg("--version")
@@ -1248,6 +1257,7 @@ fn bun_available() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn run_ts(script: &Path, state: &Path) -> Value {
     let output = Command::new("bun")
         .arg(script)
@@ -1268,6 +1278,7 @@ fn run_ts(script: &Path, state: &Path) -> Value {
     serde_json::from_str(line).expect("typescript JSON output")
 }
 
+#[cfg(unix)]
 fn run_ts_args(script: &Path, args: &[&str]) -> Value {
     let output = Command::new("bun")
         .arg(script)
@@ -1288,6 +1299,7 @@ fn run_ts_args(script: &Path, args: &[&str]) -> Value {
     serde_json::from_str(line).expect("typescript JSON output")
 }
 
+#[cfg(unix)]
 fn ts_oracle_root() -> PathBuf {
     if let Some(configured) = std::env::var_os("SB_JOURNAL_TS_ORACLE") {
         let path = PathBuf::from(configured);
@@ -1308,6 +1320,7 @@ fn ts_oracle_root() -> PathBuf {
 }
 
 #[test]
+#[cfg(unix)]
 fn rust_backup_restores_through_the_typescript_oracle() {
     assert!(
         bun_available(),
@@ -1359,7 +1372,7 @@ mkdirSync(dirname(log),{{recursive:true,mode:0o700}});
 writeFileSync(log,readFileSync(empty),{{mode:0o600}});
 console.log(JSON.stringify(report));
 "#,
-            oracle.display()
+            oracle.to_string_lossy().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -1389,6 +1402,7 @@ console.log(JSON.stringify(report));
 }
 
 #[test]
+#[cfg(unix)]
 fn typescript_backup_restores_through_rust() {
     assert!(
         bun_available(),
@@ -1419,8 +1433,8 @@ const report = runBackup(binding,backup);
 j.close();
 console.log(JSON.stringify({{entry,report}}));
 "#,
-            oracle.display(),
-            oracle.display()
+            oracle.to_string_lossy().replace('\\', "/"),
+            oracle.to_string_lossy().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -1462,6 +1476,7 @@ console.log(JSON.stringify({{entry,report}}));
 }
 
 #[test]
+#[cfg(unix)]
 fn typescript_and_rust_read_each_others_journal_and_log() {
     assert!(
         bun_available(),
@@ -1485,7 +1500,7 @@ j.retract("req-ts", "finding", 1, "sess-ts", "forget-ts");
 console.log(JSON.stringify({{ finding, format }}));
 j.close();
 "#,
-            oracle.display()
+            oracle.to_string_lossy().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -1546,7 +1561,7 @@ const replay = j.put("req-ts", "sess-ts", {{kind:"checkpoint",key:"rust",outcome
 console.log(JSON.stringify({{finding:j.read("req-ts","finding"),format:j.read("req-ts","format"),rust:j.read("req-ts","rust"),replay,requests:j.requests()}}));
 j.close();
 "#,
-            oracle.display()
+            oracle.to_string_lossy().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -1754,6 +1769,7 @@ fn legacy_v1_backup_restores_and_upgrades_on_open() {
 
 #[test]
 fn restore_refuses_tampered_manifest_or_evidence() {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     let root = temp_root();
@@ -1864,29 +1880,32 @@ fn restore_refuses_tampered_manifest_or_evidence() {
     );
     assert!(!out.exists());
 
-    let linked_evidence = root.join("linked.evidence");
-    private_dir(&linked_evidence);
-    symlink(
-        root.join("backup.db.evidence/0000.md"),
-        linked_evidence.join("0000.md"),
-    )
-    .unwrap();
-    let error = restore(
-        "proj-a",
-        &RestoreOptions {
-            from: &backup_file,
-            out: &out,
-            revocations: &log,
-            head: &head,
-            manifest: None,
-            evidence: Some(&linked_evidence),
-        },
-    )
-    .unwrap_err();
-    assert_eq!(
-        error_kind(&error),
-        Some(JournalErrorCode::StorageUnavailable)
-    );
-    assert!(!out.exists());
+    #[cfg(unix)]
+    {
+        let linked_evidence = root.join("linked.evidence");
+        private_dir(&linked_evidence);
+        symlink(
+            root.join("backup.db.evidence/0000.md"),
+            linked_evidence.join("0000.md"),
+        )
+        .unwrap();
+        let error = restore(
+            "proj-a",
+            &RestoreOptions {
+                from: &backup_file,
+                out: &out,
+                revocations: &log,
+                head: &head,
+                manifest: None,
+                evidence: Some(&linked_evidence),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error_kind(&error),
+            Some(JournalErrorCode::StorageUnavailable)
+        );
+        assert!(!out.exists());
+    }
     let _ = fs::remove_dir_all(root);
 }

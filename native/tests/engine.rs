@@ -14,7 +14,7 @@ struct Dir {
 
 impl Dir {
     fn new(prefix: &str) -> Self {
-        let base = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+        let base = brain_kb_worker::canonical_path(&std::env::temp_dir()).expect("temp dir");
         loop {
             let name = format!(
                 "{prefix}{}-{}",
@@ -343,12 +343,15 @@ fn reads_unindexed_files_but_rejects_traversal_and_symlinks() {
         code(engine.read("/etc/passwd.md", None).unwrap_err()),
         "invalid_input"
     );
-    std::os::unix::fs::symlink(root.path.join("note.md"), root.path.join("linked.md"))
-        .expect("symlink");
-    assert_eq!(
-        code(engine.read("linked.md", None).unwrap_err()),
-        "not_found"
-    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.path.join("note.md"), root.path.join("linked.md"))
+            .expect("symlink");
+        assert_eq!(
+            code(engine.read("linked.md", None).unwrap_err()),
+            "not_found"
+        );
+    }
     assert_eq!(
         code(engine.read("missing.md", None).unwrap_err()),
         "not_found"

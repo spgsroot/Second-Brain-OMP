@@ -6,11 +6,15 @@
 //! revision hash; SHA-256 only names the exact bytes.
 
 use std::collections::{BTreeMap, HashSet};
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,10 +176,17 @@ struct Analyzed {
 }
 
 pub struct Root {
+    #[cfg(unix)]
     root_fd: OwnedFd,
     root_path: PathBuf,
+    #[cfg(unix)]
     root_dev: libc::dev_t,
+    #[cfg(unix)]
     root_ino: libc::ino_t,
+    #[cfg(windows)]
+    root_vol: u32,
+    #[cfg(windows)]
+    root_index: u64,
 }
 
 impl Root {
@@ -184,26 +195,38 @@ impl Root {
             return Err(invalid_path("root must be absolute"));
         }
         // A trailing slash makes lstat follow the final symlink; components() drops it.
-        let given = path.components().as_path();
-        if fs::symlink_metadata(given)
+        let given = crate::strip_verbatim(path.components().as_path().to_path_buf());
+        if fs::symlink_metadata(&given)
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(true)
         {
             return Err(not_found("root is missing or a symlink"));
         }
         let real =
-            fs::canonicalize(given).map_err(|_| not_found("root cannot be canonicalized"))?;
+            crate::canonical_path(&given).map_err(|_| not_found("root cannot be canonicalized"))?;
         if !real.is_dir() || real != given {
             return Err(invalid_path("root must be a canonical directory"));
         }
-        let root_fd = open_root(&real)?;
-        let (root_dev, root_ino) = fd_identity(root_fd.as_raw_fd())?;
-        Ok(Self {
-            root_fd,
-            root_path: real,
-            root_dev,
-            root_ino,
-        })
+        #[cfg(unix)]
+        {
+            let root_fd = open_root(&real)?;
+            let (root_dev, root_ino) = fd_identity(root_fd.as_raw_fd())?;
+            Ok(Self {
+                root_fd,
+                root_path: real,
+                root_dev,
+                root_ino,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let (root_vol, root_index) = win_path_identity(&real, true)?;
+            Ok(Self {
+                root_path: real,
+                root_vol,
+                root_index,
+            })
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -212,7 +235,7 @@ impl Root {
 
     /// The by-path root must still be the directory pinned at open.
     pub fn verify(&self) -> Result<(), PolicyError> {
-        let current = fs::canonicalize(&self.root_path)
+        let current = crate::canonical_path(&self.root_path)
             .map_err(|_| PolicyError::new(PolicyErrorKind::RootChanged, "root disappeared"))?;
         if current != self.root_path {
             return Err(PolicyError::new(
@@ -220,13 +243,37 @@ impl Root {
                 "root path changed",
             ));
         }
-        let fd = open_root(&self.root_path)?;
-        let (dev, ino) = fd_identity(fd.as_raw_fd())?;
-        if dev != self.root_dev || ino != self.root_ino {
-            return Err(PolicyError::new(
-                PolicyErrorKind::RootChanged,
-                "root identity changed",
-            ));
+        #[cfg(unix)]
+        {
+            let fd = open_root(&self.root_path)?;
+            let (dev, ino) = fd_identity(fd.as_raw_fd())?;
+            if dev != self.root_dev || ino != self.root_ino {
+                return Err(PolicyError::new(
+                    PolicyErrorKind::RootChanged,
+                    "root identity changed",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if fs::symlink_metadata(&self.root_path)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
+            {
+                return Err(PolicyError::new(
+                    PolicyErrorKind::RootChanged,
+                    "root identity changed",
+                ));
+            }
+            let (vol, index) = win_path_identity(&self.root_path, true).map_err(|_| {
+                PolicyError::new(PolicyErrorKind::RootChanged, "root identity changed")
+            })?;
+            if vol != self.root_vol || index != self.root_index {
+                return Err(PolicyError::new(
+                    PolicyErrorKind::RootChanged,
+                    "root identity changed",
+                ));
+            }
         }
         Ok(())
     }
@@ -274,8 +321,8 @@ impl Root {
             let meta = file.metadata()?;
             let id = nfc(&rel);
             let mtime_ns = mtime_ns(&meta);
-            let inode = meta.ino();
-            let file_size = meta.size();
+            let inode = file_inode(&file, &meta);
+            let file_size = meta.len();
             if known.get(&id) == Some(&revision) {
                 docs.insert(
                     id.clone(),
@@ -352,8 +399,8 @@ impl Root {
                     id,
                     path: rel,
                     mtime_ns: mtime_ns(&meta),
-                    inode: meta.ino(),
-                    file_size: meta.size(),
+                    inode: file_inode(&file, &meta),
+                    file_size: meta.len(),
                 },
             );
         }
@@ -414,8 +461,8 @@ impl Root {
             let meta = file.metadata()?;
             let id = nfc(rel);
             let mtime_ns = mtime_ns(&meta);
-            let inode = meta.ino();
-            let file_size = meta.size();
+            let inode = file_inode(&file, &meta);
+            let file_size = meta.len();
             if known.get(&id) == Some(&revision) {
                 docs.insert(
                     id.clone(),
@@ -529,10 +576,14 @@ impl Root {
 
     fn walk_relatives(&self) -> Result<Vec<String>, PolicyError> {
         let mut out = Vec::new();
+        #[cfg(unix)]
         self.collect_dir(self.root_fd.as_raw_fd(), "", &mut out)?;
+        #[cfg(windows)]
+        self.collect_dir_win(&self.root_path, "", &mut out)?;
         Ok(out)
     }
 
+    #[cfg(unix)]
     fn collect_dir(
         &self,
         dir_fd: RawFd,
@@ -594,17 +645,81 @@ impl Root {
         Ok(())
     }
 
-    fn open_existing(&self, rel: &str) -> Result<File, PolicyError> {
-        match open_relative(self.root_fd.as_raw_fd(), rel) {
-            Ok(file) => return Ok(file),
-            Err(error) if error.kind() == PolicyErrorKind::Io => return Err(error),
-            Err(_) => {}
+    #[cfg(windows)]
+    fn collect_dir_win(
+        &self,
+        dir_path: &Path,
+        rel_dir: &str,
+        out: &mut Vec<String>,
+    ) -> Result<(), PolicyError> {
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(dir_path)? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == "." || name == ".." || !valid_component(&name) {
+                continue;
+            }
+            entries.push((name, entry.path()));
         }
-        // macOS stores NFD names while ids are NFC. Resolve components by normalized name.
-        let Some(actual) = self.resolve_nfc(rel) else {
-            return Err(not_found("file does not exist"));
-        };
-        open_relative(self.root_fd.as_raw_fd(), &actual)
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in entries {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if is_reparse_or_symlink(&meta) {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if meta.is_dir() {
+                if EXCLUDE_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                self.collect_dir_win(&path, &rel, out)?;
+            } else if meta.is_file() && name.ends_with(".md") {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_existing(&self, rel: &str) -> Result<File, PolicyError> {
+        #[cfg(unix)]
+        {
+            match open_relative(self.root_fd.as_raw_fd(), rel) {
+                Ok(file) => return Ok(file),
+                Err(error) if error.kind() == PolicyErrorKind::Io => return Err(error),
+                Err(_) => {}
+            }
+            // macOS stores NFD names while ids are NFC. Resolve components by normalized name.
+            let Some(actual) = self.resolve_nfc(rel) else {
+                return Err(not_found("file does not exist"));
+            };
+            open_relative(self.root_fd.as_raw_fd(), &actual)
+        }
+        #[cfg(windows)]
+        {
+            match open_relative_win(&self.root_path, rel) {
+                Ok(file) => return Ok(file),
+                Err(error) if error.kind() == PolicyErrorKind::Io => return Err(error),
+                Err(_) => {}
+            }
+            let Some(actual) = self.resolve_nfc(rel) else {
+                return Err(not_found("file does not exist"));
+            };
+            open_relative_win(&self.root_path, &actual)
+        }
     }
 
     fn resolve_nfc(&self, rel: &str) -> Option<String> {
@@ -687,6 +802,7 @@ fn valid_component(name: &str) -> bool {
         && !name.chars().any(|ch| (ch as u32) < 32)
 }
 
+#[cfg(unix)]
 fn list_dir(dir_fd: RawFd) -> Result<Vec<Vec<u8>>, PolicyError> {
     let owned = dup_fd(dir_fd)?;
     let raw = owned.as_raw_fd();
@@ -720,6 +836,7 @@ fn list_dir(dir_fd: RawFd) -> Result<Vec<Vec<u8>>, PolicyError> {
     Ok(names)
 }
 
+#[cfg(unix)]
 fn open_root(path: &Path) -> Result<OwnedFd, PolicyError> {
     let name =
         CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid_path("NUL in root path"))?;
@@ -736,6 +853,7 @@ fn open_root(path: &Path) -> Result<OwnedFd, PolicyError> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn fd_identity(fd: RawFd) -> Result<(libc::dev_t, libc::ino_t), PolicyError> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -748,6 +866,7 @@ fn fd_identity(fd: RawFd) -> Result<(libc::dev_t, libc::ino_t), PolicyError> {
     Ok((stat.st_dev, stat.st_ino))
 }
 
+#[cfg(unix)]
 fn dup_fd(fd: RawFd) -> Result<OwnedFd, PolicyError> {
     let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if copy < 0 {
@@ -756,6 +875,7 @@ fn dup_fd(fd: RawFd) -> Result<OwnedFd, PolicyError> {
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
+#[cfg(unix)]
 fn open_relative(root_fd: RawFd, rel: &str) -> Result<File, PolicyError> {
     let mut dir = dup_fd(root_fd)?;
     let mut parts = rel.split('/').peekable();
@@ -798,14 +918,196 @@ fn open_relative(root_fd: RawFd, rel: &str) -> Result<File, PolicyError> {
     }
 }
 
+#[cfg(windows)]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(windows)]
+fn open_relative_win(root_path: &Path, rel: &str) -> Result<File, PolicyError> {
+    let mut current = root_path.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\\') {
+            return Err(invalid_path("invalid path component"));
+        }
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(not_found("file does not exist"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if is_reparse_or_symlink(&meta) {
+            return Err(not_found("file does not exist or is a symlink"));
+        }
+        let last = parts.peek().is_none();
+        if last {
+            if !meta.is_file() {
+                return Err(not_found("path is not a regular file"));
+            }
+            let real =
+                crate::canonical_path(&current).map_err(|_| not_found("file disappeared"))?;
+            if !real.starts_with(root_path) || real == root_path {
+                return Err(not_found("path escapes root"));
+            }
+            let file = File::open(&real).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    not_found("file does not exist")
+                } else {
+                    error.into()
+                }
+            })?;
+            if !file.metadata()?.file_type().is_file() {
+                return Err(not_found("path is not a regular file"));
+            }
+            return Ok(file);
+        } else if !meta.is_dir() {
+            return Err(not_found("parent component is not a directory"));
+        }
+    }
+    Err(invalid_path("empty path"))
+}
+
+#[cfg(windows)]
+mod win_id {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+
+    pub fn handle_identity(handle: *mut c_void) -> std::io::Result<(u32, u64, u32)> {
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        let index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        Ok((info.volume_serial_number, index, info.file_attributes))
+    }
+
+    pub fn file_index(file: &std::fs::File) -> u64 {
+        handle_identity(file.as_raw_handle())
+            .map(|(_, index, _)| index)
+            .unwrap_or(0)
+    }
+
+    pub fn path_identity(path: &Path, require_dir: bool) -> std::io::Result<(u32, u64)> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = handle_identity(handle);
+        unsafe {
+            CloseHandle(handle);
+        }
+        let (vol, index, attrs) = result?;
+        if require_dir && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "root is not a directory",
+            ));
+        }
+        Ok((vol, index))
+    }
+}
+
+#[cfg(windows)]
+fn win_path_identity(path: &Path, require_dir: bool) -> Result<(u32, u64), PolicyError> {
+    win_id::path_identity(path, require_dir).map_err(Into::into)
+}
+
+fn file_inode(file: &File, meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        meta.ino()
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        win_id::file_index(file)
+    }
+}
+
 fn hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> i64 {
-    meta.mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec())
+    #[cfg(unix)]
+    {
+        meta.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
+            .unwrap_or(0)
+    }
 }
 
 pub(crate) fn now_secs() -> f64 {
@@ -1312,6 +1614,7 @@ static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1323,7 +1626,7 @@ mod tests {
 
     impl Dir {
         fn new(prefix: &str) -> Self {
-            let base = fs::canonicalize(std::env::temp_dir()).expect("temp dir");
+            let base = crate::canonical_path(&std::env::temp_dir()).expect("temp dir");
             loop {
                 let name = format!(
                     "{prefix}{}-{}",
@@ -1333,6 +1636,7 @@ mod tests {
                 let path = base.join(name);
                 match fs::create_dir(&path) {
                     Ok(()) => {
+                        #[cfg(unix)]
                         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
                             .expect("private dir");
                         return Self { path };
@@ -1358,6 +1662,7 @@ mod tests {
         fs::write(path, data).expect("write fixture");
     }
 
+    #[cfg(unix)]
     fn sha(data: &[u8]) -> String {
         hex(data)
     }
@@ -1569,6 +1874,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn scan_and_read_keep_path_correctness_without_hashes() {
         let root = Dir::new("kb-policy-");
         let active = include_str!("../tests/fixtures/active.md").as_bytes();
@@ -1599,6 +1905,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn replaced_parent_symlink_is_not_followed() {
         let dir = Dir::new("kb-policy-link-");
         write(&dir.path, "sub/note.md", b"# Note\n\nsaffron\n");

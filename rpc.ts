@@ -1,7 +1,8 @@
 import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-export const WORKER = fileURLToPath(new URL('./native/target/release/brain-kb-worker', import.meta.url));
+const WORKER_BIN = process.platform === 'win32' ? './native/target/release/brain-kb-worker.exe' : './native/target/release/brain-kb-worker';
+export const WORKER = fileURLToPath(new URL(WORKER_BIN, import.meta.url));
 export type Reply = Record<string, unknown> & {id: number; ok: boolean};
 export class NativeError extends Error {
   constructor(public readonly code: string, message: string) {super(message); this.name = 'NativeError';}

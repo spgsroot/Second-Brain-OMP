@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,6 +27,7 @@ use sha2::{Digest, Sha256};
 pub const JOURNAL_SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+#[cfg(unix)]
 const EVIDENCE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const MAX_EVIDENCE_FILES: usize = 10_000;
@@ -216,13 +218,30 @@ struct FileSignature {
 
 impl FileSignature {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            // ctime catches same-length rewrites that restore mtime.
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            inode: metadata.ino(),
-            device: metadata.dev(),
+        #[cfg(unix)]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                // ctime catches same-length rewrites that restore mtime.
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+                inode: metadata.ino(),
+                device: metadata.dev(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                changed: (
+                    metadata.creation_time() as i64,
+                    metadata.last_write_time() as i64,
+                ),
+                inode: 0,
+                device: 0,
+            }
         }
     }
 }
@@ -1182,12 +1201,13 @@ fn copy_file_verified(
 ) -> crate::Result<()> {
     let result = (|| -> crate::Result<()> {
         let mut source = File::open(source_path)?;
-        let mut target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options
             .mode(PRIVATE_FILE_MODE)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(target_path)?;
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut target = options.open(target_path)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; COPY_BUFFER];
         let mut total = 0u64;
@@ -1776,12 +1796,13 @@ fn append_revocation_log(
     line.push('\n');
     let existed = path.exists();
     let write = (|| -> crate::Result<()> {
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        options
             .mode(PRIVATE_FILE_MODE)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(path)?;
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
         Ok(())
@@ -2222,15 +2243,16 @@ fn collect_evidence(
                 .insert(reference.revision.clone());
         }
     }
-    fs::DirBuilder::new()
-        .mode(EVIDENCE_DIR_MODE)
-        .create(evidence_dir)
-        .map_err(|_| {
-            jerr(
-                JournalErrorCode::StorageUnavailable,
-                "evidence directory is unavailable",
-            )
-        })?;
+    #[allow(unused_mut)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(EVIDENCE_DIR_MODE);
+    builder.create(evidence_dir).map_err(|_| {
+        jerr(
+            JournalErrorCode::StorageUnavailable,
+            "evidence directory is unavailable",
+        )
+    })?;
     let result = (|| -> crate::Result<Vec<EvidenceItem>> {
         if wanted.is_empty() {
             return Ok(Vec::new());
@@ -2341,7 +2363,14 @@ fn private_destination(path: &Path) -> crate::Result<()> {
             "backup and restore require a private output directory",
         )
     })?;
-    if !metadata.is_dir() || metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_dir() {
+        return fail(
+            JournalErrorCode::StorageUnavailable,
+            "backup and restore require a private output directory",
+        );
+    }
+    #[cfg(unix)]
+    if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
         return fail(
             JournalErrorCode::StorageUnavailable,
             "backup and restore require a private output directory",
@@ -2362,12 +2391,13 @@ fn assert_absent(path: &Path, label: &str) -> crate::Result<()> {
 
 fn write_private_file(path: &Path, data: &[u8]) -> crate::Result<()> {
     let result = (|| -> crate::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options
             .mode(PRIVATE_FILE_MODE)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(path)?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())
@@ -2530,8 +2560,10 @@ fn restore_inner(project: &str, options: &RestoreOptions<'_>) -> crate::Result<R
         let revisions = count_table(conn, "revisions")?;
         drop(restored.take());
 
-        let file = File::open(&tmp)?;
-        file.sync_all()?;
+        {
+            let file = OpenOptions::new().read(true).write(true).open(&tmp)?;
+            file.sync_all()?;
+        }
         fs::hard_link(&tmp, options.out)?;
         linked = true;
         fsync_parent(options.out);
@@ -3299,8 +3331,27 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     unsafe { libc::geteuid() as u32 }
+}
+
+#[cfg(windows)]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn real_state_dir(state_dir: &Path) -> crate::Result<PathBuf> {
@@ -3310,12 +3361,14 @@ fn real_state_dir(state_dir: &Path) -> crate::Result<PathBuf> {
             "journal binding unavailable",
         );
     }
-    let root = fs::canonicalize(state_dir).map_err(|_| {
-        jerr(
-            JournalErrorCode::BindingUnavailable,
-            "journal storage unavailable",
-        )
-    })?;
+    let root = fs::canonicalize(state_dir)
+        .map(strip_verbatim)
+        .map_err(|_| {
+            jerr(
+                JournalErrorCode::BindingUnavailable,
+                "journal storage unavailable",
+            )
+        })?;
     let metadata = fs::symlink_metadata(&root).map_err(|_| {
         jerr(
             JournalErrorCode::BindingUnavailable,
@@ -3334,11 +3387,14 @@ fn real_state_dir(state_dir: &Path) -> crate::Result<PathBuf> {
 fn storage_dir(state_dir: &Path, project: &str) -> crate::Result<PathBuf> {
     let base = state_dir.join("second-brain");
     if let Ok(metadata) = fs::symlink_metadata(&base) {
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.uid() != current_uid()
-            || metadata.mode() & 0o077 != 0
-        {
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return fail(
+                JournalErrorCode::StorageUnavailable,
+                "journal storage is not private",
+            );
+        }
+        #[cfg(unix)]
+        if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
             return fail(
                 JournalErrorCode::StorageUnavailable,
                 "journal storage is not private",
@@ -3349,27 +3405,30 @@ fn storage_dir(state_dir: &Path, project: &str) -> crate::Result<PathBuf> {
 }
 
 fn ensure_private_dir(path: &Path) -> crate::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(EVIDENCE_DIR_MODE)
-        .create(path)
-        .map_err(|_| {
-            jerr(
-                JournalErrorCode::StorageUnavailable,
-                "journal storage unavailable",
-            )
-        })?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(EVIDENCE_DIR_MODE);
+    builder.create(path).map_err(|_| {
+        jerr(
+            JournalErrorCode::StorageUnavailable,
+            "journal storage unavailable",
+        )
+    })?;
     let metadata = fs::symlink_metadata(path).map_err(|_| {
         jerr(
             JournalErrorCode::StorageUnavailable,
             "journal storage unavailable",
         )
     })?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != current_uid()
-        || metadata.mode() & 0o077 != 0
-    {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return fail(
+            JournalErrorCode::StorageUnavailable,
+            "journal storage is not private",
+        );
+    }
+    #[cfg(unix)]
+    if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
         return fail(
             JournalErrorCode::StorageUnavailable,
             "journal storage is not private",
@@ -3389,7 +3448,14 @@ fn check_private_file(path: &Path) -> crate::Result<()> {
             )
         }
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.uid() != current_uid() {
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return fail(
+            JournalErrorCode::StorageUnavailable,
+            "journal file is not private",
+        );
+    }
+    #[cfg(unix)]
+    if metadata.uid() != current_uid() {
         return fail(
             JournalErrorCode::StorageUnavailable,
             "journal file is not private",
@@ -3399,9 +3465,16 @@ fn check_private_file(path: &Path) -> crate::Result<()> {
 }
 
 fn set_file_mode(path: &Path, mode: u32) -> crate::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
-    permissions.set_mode(mode);
-    fs::set_permissions(path, permissions)?;
+    #[cfg(unix)]
+    {
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(mode);
+        fs::set_permissions(path, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
     Ok(())
 }
 

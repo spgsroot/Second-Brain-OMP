@@ -25,15 +25,29 @@ pub fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
 }
 
+fn home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("USERPROFILE")
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        })
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set".into())
+}
+
 pub fn project_config(cwd: &Path) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let path = fs::canonicalize(cwd)?;
-    Ok(PathBuf::from(home)
-        .join(".config/omp/second-brain/projects")
-        .join(format!(
-            "{}.json",
-            digest(path.to_string_lossy().as_bytes())
-        )))
+    let home = home_dir()?;
+    let path = crate::canonical_path(cwd)?;
+    Ok(home.join(".config/omp/second-brain/projects").join(format!(
+        "{}.json",
+        digest(path.to_string_lossy().as_bytes())
+    )))
 }
 
 pub fn load_binding(path: &Path) -> Result<Binding> {
@@ -85,14 +99,14 @@ fn private_file(path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 fn remove_created(path: &Path, created: Option<&std::fs::Metadata>) {
-    let Some(created) = created else { return };
+    let Some(_created) = created else { return };
     let Ok(current) = fs::symlink_metadata(path) else {
         return;
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if created.dev() != current.dev() || created.ino() != current.ino() {
+        if _created.dev() != current.dev() || _created.ino() != current.ino() {
             return;
         }
     }
@@ -109,8 +123,8 @@ pub fn initialize(
     capture: bool,
     extension: Option<&Path>,
 ) -> Result<PathBuf> {
-    let worktree = fs::canonicalize(worktree)?;
-    let kb_root = fs::canonicalize(kb_root)?;
+    let worktree = crate::canonical_path(worktree)?;
+    let kb_root = crate::canonical_path(kb_root)?;
     if !worktree.is_dir() || !kb_root.is_dir() {
         return Err("worktree and KB must be directories".into());
     }
@@ -122,10 +136,8 @@ pub fn initialize(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or("invalid configuration path")?;
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let state_dir = PathBuf::from(home)
-        .join(".local/share/omp-second-brain")
-        .join(key);
+    let home = home_dir()?;
+    let state_dir = home.join(".local/share/omp-second-brain").join(key);
     let binding = Binding {
         project: format!("project-{}", &key[..16]),
         worktrees: vec![worktree.clone()],
@@ -136,7 +148,7 @@ pub fn initialize(
     let loader = worktree.join(".omp/extensions/second-brain.ts");
     let loader_content = extension
         .map(|p| -> Result<String> {
-            let path = fs::canonicalize(p)?;
+            let path = crate::canonical_path(p)?;
             if !path.is_file() {
                 return Err("extension must be a file".into());
             }
