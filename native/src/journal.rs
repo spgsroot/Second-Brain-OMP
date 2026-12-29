@@ -318,7 +318,62 @@ impl Journal {
     pub fn recall(&self, query: &str) -> crate::Result<Vec<Entry>> {
         self.with_inner(|inner| {
             ensure_authority(inner, &self.log_path, &self.project)?;
-            recall_entries(inner, query)
+            recall_entries(&inner.conn, inner.fts, query, false)
+        })
+    }
+
+    pub(crate) fn recall_related(&self, query: &str, related: &str) -> crate::Result<Vec<Entry>> {
+        if related.is_empty() {
+            return self.recall(query);
+        }
+        let (direct, extra) = self.channels(query, related, false)?;
+        Ok(crate::concepts::combine(direct, extra, 5, |a, b| {
+            a.request == b.request && a.key == b.key
+        }))
+    }
+
+    // Keep ranking metadata out of Entry: its serialization is part of the journal contract.
+    pub(crate) fn channels(
+        &self,
+        query: &str,
+        related: &str,
+        automatic: bool,
+    ) -> crate::Result<(Vec<Entry>, Vec<Entry>)> {
+        self.with_inner(|inner| {
+            ensure_authority(inner, &self.log_path, &self.project)?;
+            let tx = inner.conn.transaction()?;
+            let direct = recall_entries(&tx, inner.fts, query, automatic)?;
+            let extra = if related.is_empty() {
+                Vec::new()
+            } else {
+                recall_entries(&tx, inner.fts, related, automatic)?
+            };
+            tx.commit()?;
+            Ok((direct, extra))
+        })
+    }
+
+    #[cfg(feature = "semantic")]
+    pub(crate) fn memory_page(&self, request: &str, key: &str) -> crate::Result<Vec<Entry>> {
+        self.with_inner(|inner| {
+            ensure_authority(inner,&self.log_path,&self.project)?;
+            let mut stmt=inner.conn.prepare_cached("SELECT * FROM head WHERE (request,key)>(?1,?2) AND status='live' AND kind='memory' ORDER BY request,key LIMIT 8")?;
+            let rows=stmt.query_map(params![request,key],to_entry)?;
+            collect_entries(rows)
+        })
+    }
+
+    pub(crate) fn confirmations(&self, row: &Entry) -> crate::Result<(i64, String)> {
+        self.with_inner(|inner| {
+            Ok(inner.conn.prepare_cached("SELECT count(*), coalesce(max(created_at),'') FROM operations WHERE request=?1 AND key=?2 AND version=?3")?
+                .query_row(params![row.request,row.key,row.version as i64], |r| Ok((r.get(0)?,r.get(1)?)))?)
+        })
+    }
+
+    pub(crate) fn age(&self, entry: &Entry) -> crate::Result<Option<i64>> {
+        self.with_inner(|inner| {
+            Ok(inner.conn.prepare_cached("SELECT max(0, unixepoch() - unixepoch(created_at)) FROM revisions WHERE request=?1 AND key=?2 AND version=?3")?
+                .query_row(params![entry.request, entry.key, entry.version as i64], |r| r.get(0))?)
         })
     }
 
@@ -367,18 +422,23 @@ impl Journal {
             Some(value) => Some(json_integer(&value, "readVersion")?),
             None => None,
         };
-        let input_hash = input_hash(&input);
         self.with_inner(|inner| {
-            put_inner(
-                inner,
-                self,
-                &request,
-                &session,
-                &input,
-                read_version,
-                &input_hash,
-            )
+            put_inner(inner, self, &request, &session, &input, read_version, false)
         })
+    }
+
+    // Only the grounded runtime path can opt in. Generic journal operations
+    // retain their strict operation-key and expected-version semantics.
+    pub(crate) fn remember(
+        &self,
+        request: &str,
+        session: &str,
+        input: Value,
+    ) -> crate::Result<Entry> {
+        let request = validate_id(request, "request")?;
+        let session = validate_id(session, "session")?;
+        let input = validate_put(&input)?;
+        self.with_inner(|inner| put_inner(inner, self, &request, &session, &input, Some(0), true))
     }
 
     pub fn retract(
@@ -396,7 +456,34 @@ impl Journal {
         let operation = validate_id(operation, "operation")?;
         self.with_inner(|inner| {
             retract_inner(inner, self, &request, &key, expected, &session, &operation)
-        })
+        })?;
+        // The primary revocation is durable. A missing, corrupt or locked cache
+        // must not turn it into a failed write. Resolution always checks the head.
+        let _ = self.purge_vectors(&request, &key);
+        Ok(())
+    }
+
+    fn purge_vectors(&self, request: &str, key: &str) -> crate::Result<()> {
+        use rusqlite::OpenFlags;
+        let path = self.log_path.with_file_name("semantic.db");
+        if !path.exists() {
+            return Ok(());
+        }
+        check_private_file(&path)?;
+        #[cfg(unix)]
+        if fs::metadata(&path)?.nlink() != 1 {
+            return Ok(());
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(10))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
+        if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == 0x53424d31 {
+            db.execute("DELETE FROM fragments WHERE project=?1 AND kind='entry' AND request=?2 AND source=?3",params![self.project,request,key])?;
+        }
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -564,6 +651,55 @@ fn setup_database(
     Ok(())
 }
 
+// Consolidate within one request, under the same writer lock as insertion.
+// A transition from passed -> failed -> passed is not a duplicate.
+fn equivalent_memory(
+    conn: &Connection,
+    request: &str,
+    input: &PutInput,
+) -> crate::Result<Option<Entry>> {
+    let Some(proof) = input.provenance.as_ref() else {
+        return Ok(None);
+    };
+    if proof.basis != "tool-observation" || proof.source != input.summary {
+        // A model can cite the same evidence from a differently worded prompt.
+        // Compare its actual excerpt, not the turn-specific receipt. Never
+        // equate paraphrases or promote a hypothesis to an observation.
+        return Ok(conn
+            .prepare_cached(
+                "SELECT * FROM head WHERE request=?1 AND kind='memory' AND status='live'
+             AND summary=?2 AND outcome=?3 AND external_id=?4
+             AND json_extract(provenance,'$.source')=?5 AND json_extract(provenance,'$.basis')=?4
+             ORDER BY created_at DESC, key LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    request,
+                    input.summary,
+                    input.outcome,
+                    proof.basis,
+                    proof.source
+                ],
+                to_entry,
+            )
+            .optional()?);
+    }
+    let opposite = if let Some(command) = input.summary.strip_prefix("Tests passed: ") {
+        format!("Tests failed: {command}")
+    } else if let Some(command) = input.summary.strip_prefix("Tests failed: ") {
+        format!("Tests passed: {command}")
+    } else {
+        input.summary.clone()
+    };
+    let previous = conn.prepare_cached(
+        "SELECT h.* FROM events e JOIN head h ON h.request=e.request AND h.key=e.key AND h.version=e.version
+         WHERE e.request=?1 AND h.kind='memory' AND h.status='live' AND h.summary IN (?2,?3)
+         AND h.external_id='tool-observation' AND json_extract(h.provenance,'$.source')=h.summary
+         AND json_extract(h.provenance,'$.basis')='tool-observation' ORDER BY e.seq DESC LIMIT 1"
+    )?.query_row(params![request,input.summary,opposite], to_entry).optional()?;
+    Ok(previous.filter(|p| p.summary == input.summary && p.outcome == input.outcome))
+}
+
 fn put_inner(
     inner: &mut Inner,
     journal: &Journal,
@@ -571,8 +707,9 @@ fn put_inner(
     session: &str,
     input: &PutInput,
     read_version: Option<u64>,
-    input_hash: &str,
+    consolidate: bool,
 ) -> crate::Result<Entry> {
+    let input_hash = input_hash(input);
     let log_path = &journal.log_path;
     let project = journal.project.as_str();
     let deadline = busy_deadline();
@@ -588,11 +725,13 @@ fn put_inner(
                     "operation key was used with different content",
                 );
             }
-            let head = latest_head(tx, request, &input.key)?;
+            let saved: Entry = serde_json::from_str(&result)?;
+            // Consolidated operations point to the original, not the new receipt key.
+            let head = latest_head(tx, request, &saved.key)?;
             if head.as_ref().map(|head| head.status.as_str()) == Some("retracted") {
                 return fail(JournalErrorCode::Retracted, "entry is retracted");
             }
-            return Ok(serde_json::from_str::<Entry>(&result)?);
+            return Ok(saved);
         }
         if let Some(read_version) = read_version {
             if read_version != input.expected {
@@ -612,6 +751,15 @@ fn put_inner(
                 JournalErrorCode::RevisionConflict,
                 "expected version is stale",
             );
+        }
+        if consolidate {
+            if let Some(existing) = equivalent_memory(tx, request, input)? {
+                // Remember the idempotency key even when no new revision was needed.
+                // Otherwise a retry after an intervening failure invents a new pass.
+                tx.prepare_cached("INSERT INTO operations(request,operation,input_hash,key,version,result,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)")?
+                    .execute(params![request,input.operation,input_hash,existing.key,existing.version as i64,serde_json::to_string(&existing)?,now_iso()])?;
+                return Ok(existing);
+            }
         }
         let version = current + 1;
         let at = now_iso();
@@ -956,20 +1104,26 @@ fn row_u64(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
 }
 
-fn recall_entries(inner: &mut Inner, query: &str) -> crate::Result<Vec<Entry>> {
+fn recall_entries(
+    conn: &Connection,
+    fts: bool,
+    query: &str,
+    automatic: bool,
+) -> crate::Result<Vec<Entry>> {
+    let limit = if automatic { 15 } else { 5 };
     let terms = recall_terms(query);
     if terms.is_empty() {
         if query.trim().is_empty() {
-            let mut statement = inner.conn.prepare_cached(
+            let mut statement = conn.prepare_cached(
                 "SELECT * FROM head WHERE kind IN ('memory', 'checkpoint') AND status = 'live' \
-                 ORDER BY created_at DESC LIMIT 5",
+                 ORDER BY created_at DESC LIMIT ?1",
             )?;
-            let rows = statement.query_map([], to_entry)?;
+            let rows = statement.query_map([limit as i64], to_entry)?;
             return collect_entries(rows);
         }
         return Ok(Vec::new());
     }
-    if inner.fts {
+    if fts {
         let expression = terms
             .iter()
             .map(|term| {
@@ -982,19 +1136,31 @@ fn recall_entries(inner: &mut Inner, query: &str) -> crate::Result<Vec<Entry>> {
             })
             .collect::<Vec<_>>()
             .join(" OR ");
-        let mut statement = inner.conn.prepare_cached(
+        // For auto recall, rank rowids before decoding or joining documents. A
+        // broad query can hit the whole journal. Always check live heads after
+        // shortlisting; explicit recall retains its unbounded candidate set.
+        let sql = if automatic {
+            "WITH best AS MATERIALIZED (
+               SELECT rowid AS doc,rank AS score FROM memory_fts WHERE memory_fts MATCH ?1
+               ORDER BY rank,rowid DESC LIMIT 64
+             ) SELECT h.* FROM best JOIN memory_fts f ON f.rowid=best.doc
+               JOIN head h ON h.request=f.request AND h.key=f.key
+             WHERE h.kind='memory' AND h.status='live'
+             ORDER BY best.score,h.created_at DESC,best.doc DESC LIMIT ?2"
+        } else {
             "SELECT h.* FROM memory_fts f JOIN head h \
              ON h.request = f.request AND h.key = f.key \
              WHERE memory_fts MATCH ?1 AND h.kind IN ('memory', 'checkpoint') \
-             AND h.status = 'live' ORDER BY rank, h.created_at DESC LIMIT 5",
-        )?;
-        let rows = statement.query_map([expression], to_entry)?;
+             AND h.status = 'live' ORDER BY rank, h.created_at DESC LIMIT ?2"
+        };
+        let mut statement = conn.prepare_cached(sql)?;
+        let rows = statement.query_map(params![expression, limit as i64], to_entry)?;
         return collect_entries(rows);
     }
 
     // FTS5 should be compiled into bundled SQLite; keep a correct fallback for
     // builds without it instead of failing recall outright.
-    let mut statement = inner.conn.prepare_cached(
+    let mut statement = conn.prepare_cached(
         "SELECT * FROM head WHERE kind IN ('memory', 'checkpoint') AND status = 'live' \
          ORDER BY created_at DESC",
     )?;
@@ -1023,7 +1189,11 @@ fn recall_entries(inner: &mut Inner, query: &str) -> crate::Result<Vec<Entry>> {
         }
     }
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    Ok(scored.into_iter().take(5).map(|(_, entry)| entry).collect())
+    Ok(scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| entry)
+        .collect())
 }
 
 fn recall_terms(query: &str) -> Vec<String> {

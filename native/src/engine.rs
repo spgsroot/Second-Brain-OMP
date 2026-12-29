@@ -888,7 +888,16 @@ impl Engine {
     }
 
     fn search_inner(&mut self, query: &str, limit: usize) -> Result<Value> {
-        let (generation, evaluated_at, hits) = self.collect_hits(query, limit)?;
+        self.search_related(query, limit, "")
+    }
+
+    pub(crate) fn search_related(
+        &mut self,
+        query: &str,
+        limit: usize,
+        related: &str,
+    ) -> Result<Value> {
+        let (generation, evaluated_at, hits) = self.collect_hits(query, limit, related)?;
         let packet = packet::pack(&hits, query, &generation, evaluated_at, DEFAULT_BUDGET)?;
         Ok(serde_json::to_value(packet)?)
     }
@@ -899,10 +908,15 @@ impl Engine {
     }
 
     fn search_hits_inner(&mut self, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        Ok(self.collect_hits(query, limit)?.2)
+        Ok(self.collect_hits(query, limit, "")?.2)
     }
 
-    fn collect_hits(&mut self, query: &str, limit: usize) -> Result<(String, f64, Vec<Hit>)> {
+    fn collect_hits(
+        &mut self,
+        query: &str,
+        limit: usize,
+        related: &str,
+    ) -> Result<(String, f64, Vec<Hit>)> {
         let evaluated_at = policy::now_secs();
         validate_query(query)?;
         self.guard_ready()?;
@@ -912,6 +926,13 @@ impl Engine {
         let generation = read_meta(&tx, "generation")?
             .ok_or_else(|| engine_err(NOT_FOUND, "index has no generation; run refresh"))?;
         let rows = rank::search_at(&tx, self.trigram, query, limit, None, true, evaluated_at)?;
+        let rows = if related.is_empty() {
+            rows
+        } else {
+            let extra =
+                rank::search_at(&tx, self.trigram, related, limit, None, true, evaluated_at)?;
+            crate::concepts::combine(rows, extra, limit, |a, b| a.path == b.path)
+        };
         let hits = rows
             .into_iter()
             .map(|row| Hit {
@@ -982,6 +1003,16 @@ impl Engine {
             "revision": reading.revision,
             "text": reading.text,
         }))
+    }
+
+    #[cfg(feature = "semantic")]
+    pub(crate) fn document_page(&self, after: &str) -> Result<Vec<String>> {
+        self.guard_ready()?;
+        self.root.verify().map_err(policy_error)?;
+        let conn = self.conn.as_ref().ok_or("index unavailable")?;
+        let mut stmt = conn.prepare("SELECT id FROM documents WHERE id>?1 ORDER BY id LIMIT 8")?;
+        let rows = stmt.query_map([after], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn generation(&self) -> Result<Option<String>> {

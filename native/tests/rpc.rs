@@ -70,7 +70,12 @@ struct Rpc {
 
 impl Rpc {
     fn start() -> Self {
+        Self::with_args(&[])
+    }
+
+    fn with_args(args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_brain-kb-worker"))
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -123,6 +128,39 @@ impl Drop for Rpc {
 
 fn index_path(root: &Path) -> PathBuf {
     root.join(".gitmark/index.db")
+}
+
+#[test]
+fn manual_turn_skips_recall_but_keeps_capture_and_consent() {
+    let kb = Dir::new("manual-kb-");
+    let state = Dir::new("manual-state-");
+    let mut rpc = Rpc::with_args(&["--memory"]);
+    let mut call = |mut request: Value| {
+        request["id"] = json!(1);
+        request["session"] = json!("manual-session");
+        request["agent"] = json!("pi");
+        request["agentKind"] = json!("pi-interactive");
+        let reply = rpc.request(request);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    };
+    call(json!({"cmd":"runtime_open", "binding": {
+        "project":"manual", "kbRoot":kb.path, "stateDir":state.path, "conversationMemory":true
+    }}));
+    let saved = call(
+        json!({"cmd":"runtime_turn", "prompt":"Remember: Aurora requires backups", "autoRecall":false}),
+    );
+    assert_eq!(saved["automatic"]["saved"], true);
+    let manual = call(json!({"cmd":"runtime_turn", "prompt":"Aurora", "autoRecall":false}));
+    assert_eq!(manual["recent"], json!([]));
+    let explicit = call(json!({"cmd":"pi_tool", "name":"brain_recall", "args":{"query":"Aurora"}}));
+    assert_eq!(explicit[0]["quote"], "Aurora requires backups");
+    let paused = call(json!({"cmd":"runtime_turn", "prompt":"не запоминай", "autoRecall":false}));
+    assert_eq!(paused["paused"], true);
+    let legacy = call(json!({"cmd":"runtime_turn", "prompt":"Aurora"}));
+    assert_eq!(legacy["recent"], explicit);
+    assert_eq!(legacy["capture"], false);
+    rpc.close();
 }
 
 #[test]

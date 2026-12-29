@@ -4,6 +4,7 @@
 //! `tools/upstream/ontoship` (GitMark 0.3.1, commit cb5de9a4bb6b30654e04777fa2461bf39f9433db).
 
 pub mod cli;
+mod concepts;
 pub mod engine;
 pub mod host;
 pub mod journal;

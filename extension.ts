@@ -18,12 +18,15 @@ export default function secondBrain(
   pi: ExtensionAPI,
   createClient: ClientFactory = () => new NativeClient([WORKER, '--memory']),
 ) {
+  // The package manifest is shared by OMP and upstream Pi. Load TypeBox only
+  // in Pi; the standalone OMP install has no dependency on Pi packages.
+  if (!pi.zod) return import('./pi-extension').then(module => module.default(pi as unknown as Parameters<typeof module.default>[0]));
   const z = pi.zod;
   let client: RuntimeClient | undefined;
   let ready: Promise<RuntimeClient> | undefined;
   const sessions = new Set<string>();
   const restarted = new Set<string>();
-  const consent = new Map<string, {paused: boolean}>();
+  const consent = new Map<string, {paused: boolean; selected?: string | null; detached?: boolean}>();
   const pendingRestore = new Set<string>();
   async function closeClient(expected?: RuntimeClient): Promise<boolean> {
     const current = client;
@@ -62,8 +65,8 @@ export default function secondBrain(
     if (!pendingRestore.has(key)) return;
     const cached = consent.get(key);
     if (cached) {
-      const restored = await current.call<{paused: boolean}>({cmd: 'runtime_restore', session: currentScope.session, agent: currentScope.agent, paused: cached.paused, cwd: ctx.cwd});
-      if (typeof restored?.paused === 'boolean') consent.set(key, {paused: restored.paused});
+      const restored = await current.call<{paused: boolean}>({cmd: 'runtime_restore', session: currentScope.session, agent: currentScope.agent, ...cached, cwd: ctx.cwd});
+      if (typeof restored?.paused === 'boolean') consent.set(key, {...cached, paused: restored.paused});
     }
     pendingRestore.delete(key);
   }
@@ -81,7 +84,12 @@ export default function secondBrain(
       if (cmd === 'runtime_turn') {
         restarted.delete(key);
         const paused = (reply as {paused?: unknown} | null)?.paused;
-        if (typeof paused === 'boolean') consent.set(key, {paused});
+        if (typeof paused === 'boolean') consent.set(key, {...consent.get(key), paused});
+      } else if (cmd === 'runtime_command' && /^(new|leave|use)\b/.test(String(args.args).trim())) {
+        const selected = (reply as {selected?: string | null}).selected;
+        if (selected === null || typeof selected === 'string') {
+          consent.set(key, {paused: consent.get(key)?.paused ?? false, selected, detached: selected === null});
+        }
       }
       return reply;
     } catch (error) {
@@ -106,7 +114,8 @@ export default function secondBrain(
     refs: z.array(ref).max(4).optional(), externalId: z.string().max(128).optional(), outcome: z.enum(['unknown', 'observed']),
   };
   pi.registerTool({name: 'brain_remember', label: 'Remember project fact', description: 'Record a user quote or a finding grounded in current input or a host observation. All agents share the journal.',
-    parameters: z.object({quote: z.string().trim().min(4).max(384).optional(), note: z.string().trim().min(4).max(384).optional(), ...support}),
+    parameters: z.object({quote: z.string().trim().min(4).max(384).optional(), note: z.string().trim().min(4).max(384).optional(), ...support,
+      decision: z.string().max(97).optional(), expected: fields.expected.optional(), operation: fields.operation.optional()}),
     execute: async (_id, args, _signal, _update, ctx) => envelope(await call(ctx, 'runtime_tool', {name: 'brain_remember', args}))});
   pi.registerTool({name: 'brain_recall', label: 'Recall project experience', description: 'Search shared project history, or use an empty query for recent records. Available to every agent.',
     parameters: z.object({query: z.string().trim().max(512)}),

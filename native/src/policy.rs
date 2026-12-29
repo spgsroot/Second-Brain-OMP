@@ -1117,6 +1117,41 @@ pub(crate) fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+#[cfg(feature = "semantic")]
+pub(crate) fn may_encode(text: &str) -> bool {
+    let normalized = text.replace("\r\n", "\n");
+    if let Some(raw) = split_frontmatter(&normalized).0 {
+        let (fm, diagnostic) = parse_frontmatter_metadata(raw);
+        if diagnostic.is_some()
+            || opt_out(&fm)
+            || fm
+                .get("stale_after")
+                .and_then(parse_when)
+                .is_some_and(|at| now_secs() >= at)
+        {
+            return false;
+        }
+    }
+    !text.trim().is_empty()
+        && !crate::host::sensitive(text)
+        && !crate::host::opt_out(text)
+        && !requests_forget(text)
+        && !contains_secret(text)
+}
+
+pub(crate) fn stale(text: &str) -> bool {
+    let normalized = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
+    split_frontmatter(normalized.as_deref().unwrap_or(text))
+        .0
+        .and_then(|raw| {
+            parse_frontmatter_metadata(raw)
+                .0
+                .get("stale_after")
+                .and_then(parse_when)
+        })
+        .is_some_and(|at| now_secs() >= at)
+}
+
 fn analyze(rel: &str, text: &str) -> Analyzed {
     let normalized = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
     let indexed = normalized.as_deref().unwrap_or(text);

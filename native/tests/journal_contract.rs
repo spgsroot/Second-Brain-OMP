@@ -1,13 +1,6 @@
-//! Contract and compatibility tests for the native journal.  The shared
-//! library target does not exist yet, so this integration test includes the
-//! module directly and provides the crate-level aliases that `lib.rs` will
-//! define.
+//! Contract and compatibility tests against the journal used by the worker.
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
-type Result<T, E = Error> = std::result::Result<T, E>;
-
-#[path = "../src/journal.rs"]
-mod journal;
+use brain_kb_worker::{journal, Error};
 
 use std::fs;
 #[cfg(unix)]

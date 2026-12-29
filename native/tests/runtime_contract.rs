@@ -44,6 +44,326 @@ impl Drop for Fixture {
     }
 }
 
+fn pi_observe(runtime: &mut Runtime, root: &std::path::Path, call: &str, passed: bool) -> Value {
+    runtime.observe_scoped("pi-test", "pi", &json!({
+        "toolName":"bash", "toolCallId":call, "input":{"command":"cargo test"},
+        "isError":!passed, "content":[{"type":"text", "text":if passed {"5 passed"} else {"1 failed"}}]
+    }), root).unwrap()
+}
+
+#[test]
+fn pi_filters_checkpoints_before_limiting_and_keeps_manual_search_complete() {
+    let f = Fixture::new();
+    let mut rt = f.open();
+    for i in 0..11 {
+        let request = format!("task-{i}");
+        let (kind, key, summary) = if i < 5 {
+            ("memory", "fact", "cobalt reference with many extra words")
+        } else {
+            ("checkpoint", "checkpoint", "cobalt")
+        };
+        rt.journal_call("seed","put",&json!({"request":request,"input":{"kind":kind,"key":key,"operation":"put","summary":summary,"next":"inspect","refs":[],"externalId":"user","outcome":"unknown","expected":0}})).unwrap();
+    }
+    let manual = rt
+        .tool("reader", "brain_recall", &json!({"query":"cobalt"}))
+        .unwrap();
+    assert_eq!(manual.as_array().unwrap().len(), 5);
+    assert_eq!(manual[0]["key"], "checkpoint");
+    rt.command_scoped("reader", "pi", "use task-6").unwrap();
+    let turn = rt
+        .begin_turn_with_origin("reader", "pi", "pi-rpc", "cobalt")
+        .unwrap();
+    let rows = turn["recent"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["request"], "task-6");
+    assert!(rows[1..].iter().all(|r| r["key"] == "fact"));
+    assert_eq!(turn["trace"][0]["channel"], "checkpoint");
+}
+
+#[test]
+fn pi_automatic_writes_require_consent_direct_input_and_safe_evidence() {
+    for (enabled, kind, prompt) in [
+        (false, "pi-interactive", "remember: Keep the old schema"),
+        (true, "pi-indirect", "remember: Keep the old schema"),
+        (true, "pi-interactive", "remember: password=example123456"),
+        (true, "pi-interactive", "не запоминай"),
+        (true, "pi-interactive", ""),
+    ] {
+        let mut f = Fixture::new();
+        f.binding.conversation_memory = enabled;
+        let mut runtime = f.open();
+        let reply = runtime
+            .begin_turn_with_origin("pi-test", "pi", kind, prompt)
+            .unwrap();
+        assert!(reply.get("automatic").is_none());
+        assert!(pi_observe(&mut runtime, &f.root, "run", true)
+            .get("automatic")
+            .is_none());
+        assert_eq!(
+            runtime.tool("reader", "brain_recall", &json!({})).unwrap(),
+            json!([])
+        );
+    }
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut runtime = f.open();
+    runtime
+        .begin_turn_with_origin(
+            "pi-test",
+            "pi",
+            "pi-rpc",
+            "remember: rpc is not direct user input",
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.tool("reader", "brain_recall", &json!({})).unwrap(),
+        json!([])
+    );
+    let pending = json!({"toolName":"bash","toolCallId":"pending","input":{"command":"gh run view 42 --json databaseId,status,conclusion"},"content":[{"type":"text","text":"{\"databaseId\":42,\"status\":\"queued\",\"conclusion\":null}"}]});
+    let obs = runtime
+        .observe_scoped("pi-test", "pi", &pending, &f.root)
+        .unwrap();
+    assert_eq!(obs["terminal"], false);
+    assert!(obs.get("automatic").is_none());
+    runtime.command_scoped("pi-test", "pi", "leave").unwrap();
+    runtime
+        .begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Запомни: detached task")
+        .unwrap();
+    assert!(pi_observe(&mut runtime, &f.root, "detached", true)
+        .get("automatic")
+        .is_none());
+    assert_eq!(
+        runtime.tool("reader", "brain_recall", &json!({})).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn pi_test_history_separates_revisions_and_deduplicates_replayed_confirmations() {
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut rt = f.open();
+    rt.begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Run tests")
+        .unwrap();
+    let run = |rt: &mut Runtime, call: &str, rev: &str, pass: bool| {
+        rt.observe_scoped("pi-test","pi", &json!({
+        "toolName":"bash","toolCallId":call,"input":{"command":"cargo test"},"revision":rev,
+        "isError":!pass,"content":[{"type":"text","text": if pass {"4 passed"} else {"1 failed"}}]
+    }),&f.root)
+    };
+    let rev = "a".repeat(40);
+    let first = run(&mut rt, "one", &rev, true).unwrap();
+    let second = run(&mut rt, "two", &rev, true).unwrap();
+    assert_eq!(second["automatic"]["key"], first["automatic"]["key"]);
+    run(&mut rt, "three", &rev, false).unwrap();
+    run(&mut rt, "two", &rev, true).unwrap(); // timed-out call after a transition
+    assert_eq!(
+        rt.command_scoped("pi-test", "pi", "list")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let pass = run(&mut rt, "four", &rev, true).unwrap();
+    let other = run(&mut rt, "five", &"b".repeat(40), true).unwrap();
+    assert_ne!(other["automatic"]["key"], pass["automatic"]["key"]);
+    let rows = rt
+        .tool("reader", "brain_recall", &json!({"query":"cargo"}))
+        .unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == first["automatic"]["key"])
+        .unwrap();
+    assert_eq!(row["testedRevision"], rev);
+    assert_eq!(row["confirmations"], 2);
+    assert!(row["lastConfirmed"].is_string());
+    rt.command_scoped(
+        "pi-test",
+        "pi",
+        &format!("retract {} 1", row["key"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert!(run(&mut rt, "two", &rev, true).is_err());
+}
+
+#[test]
+fn decisions_require_direct_quotes_and_a_fresh_read_across_agents() {
+    let f = Fixture::new();
+    let mut a = f.open();
+    let mut b = f.open();
+    let quote = "Use bun for builds";
+    let key = "build/package_manager";
+    let make = |text: &str, expected: u64, op: &str| json!({"quote":text,"decision":key,"operation":op,"expected":expected});
+    a.begin_turn("one", quote).unwrap();
+    a.tool("one", "brain_remember", &make(quote, 0, "init"))
+        .unwrap();
+    let read = json!({"type":"entry","request":"project-decisions","key":key});
+    a.begin_turn("one", "Use npm instead").unwrap();
+    b.begin_turn("two", "Use yarn instead").unwrap();
+    let update = make("Use npm instead", 1, "update");
+    assert!(a.tool("one", "brain_remember", &update).is_err());
+    a.tool("one", "brain_read", &read).unwrap();
+    b.tool("two", "brain_read", &read).unwrap();
+    assert_eq!(
+        a.tool("one", "brain_remember", &update).unwrap()["version"],
+        2
+    );
+    assert_eq!(
+        a.tool("one", "brain_remember", &update).unwrap()["version"],
+        2
+    );
+    let conflict = b
+        .tool(
+            "two",
+            "brain_remember",
+            &make("Use yarn instead", 1, "other"),
+        )
+        .unwrap_err();
+    assert!(conflict
+        .to_string()
+        .contains("brain_read request=project-decisions"));
+    assert_eq!(
+        b.tool("two", "brain_read", &read).unwrap()["summary"],
+        "Use npm instead"
+    );
+    assert_eq!(
+        b.tool("two", "brain_recall", &json!({"query":"bun"}))
+            .unwrap(),
+        json!([])
+    );
+    b.begin_turn("two", "do not remember: Use yarn instead")
+        .unwrap();
+    assert!(b
+        .tool(
+            "two",
+            "brain_remember",
+            &make("Use yarn instead", 2, "paused")
+        )
+        .is_err());
+}
+
+#[test]
+fn pi_consolidation_preserves_transitions_proof_and_task_boundaries() {
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut runtime = f.open();
+    runtime
+        .begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Run tests")
+        .unwrap();
+    let first = pi_observe(&mut runtime, &f.root, "run1", true);
+    let mut other = f.open();
+    other
+        .begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Repeat")
+        .unwrap();
+    let duplicate = pi_observe(&mut other, &f.root, "run2", true);
+    assert_eq!(duplicate["automatic"]["consolidated"], true);
+    assert_eq!(duplicate["automatic"]["key"], first["automatic"]["key"]);
+    assert_eq!(
+        duplicate["automatic"]["provenance"]["receipt"],
+        first["receipt"]
+    );
+    assert_ne!(first["receipt"], duplicate["receipt"]);
+    assert_eq!(
+        pi_observe(&mut runtime, &f.root, "run3", false)["automatic"]["consolidated"],
+        false
+    );
+    assert_eq!(
+        pi_observe(&mut other, &f.root, "run4", true)["automatic"]["consolidated"],
+        false
+    );
+    let rows = runtime.command_scoped("pi-test", "pi", "list").unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    runtime.command_scoped("pi-test", "pi", "new").unwrap();
+    runtime
+        .begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Run again")
+        .unwrap();
+    let separate = pi_observe(&mut runtime, &f.root, "run5", true);
+    assert_ne!(
+        separate["automatic"]["request"],
+        first["automatic"]["request"]
+    );
+    assert_eq!(
+        runtime
+            .command_scoped("pi-test", "pi", "list")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn equivalent_notes_require_identical_evidence_and_preserve_the_original() {
+    let f = Fixture::new();
+    let mut runtime = f.open();
+    let args = json!({"note":"Keep backups", "userEvidence":"retain copies"});
+    runtime.begin_turn("owner", "Please retain copies").unwrap();
+    let original = runtime.tool("owner", "brain_remember", &args).unwrap();
+    runtime
+        .begin_turn("owner", "Always retain copies before writes")
+        .unwrap();
+    let again = runtime.tool("owner", "brain_remember", &args).unwrap();
+    assert_eq!(again["consolidated"], true);
+    assert_eq!(original["provenance"], again["provenance"]);
+    let changed = runtime
+        .tool(
+            "owner",
+            "brain_remember",
+            &json!({"note":"Keep backups", "userEvidence":"retain copies before writes"}),
+        )
+        .unwrap();
+    assert_eq!(changed["consolidated"], false);
+    assert_eq!(
+        runtime
+            .command("owner", "list")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn concept_channel_retrieves_without_common_tokens_and_honours_retraction() {
+    let f = Fixture::new();
+    fs::write(
+        f.binding.kb_root.join("ops.md"),
+        "Rollback requires an immutable revision",
+    )
+    .unwrap();
+    let mut runtime = f.open();
+    let quote = "Revert to previous build";
+    runtime.begin_turn("writer", quote).unwrap();
+    let key = runtime
+        .tool("writer", "brain_remember", &json!({"quote":quote}))
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let query = json!({"query":"откатить"});
+    let context = runtime.tool("reader", "brain_context", &query).unwrap();
+    assert_eq!(context["results"][0]["id"], "ops.md");
+    assert_eq!(
+        runtime.begin_turn("reader", "откатить").unwrap()["recent"][0]["quote"],
+        quote
+    );
+    runtime
+        .command("writer", &format!("retract {key} 1"))
+        .unwrap();
+    assert_eq!(
+        runtime.tool("reader", "brain_recall", &query).unwrap(),
+        json!([])
+    );
+    assert!(runtime
+        .set_concepts(vec![vec!["x".into(), "not a token".into()]])
+        .is_err());
+}
+
 #[test]
 fn subagents_read_and_write_shared_history_without_capture_or_approval() {
     let fixture = Fixture::new();
@@ -453,6 +773,74 @@ fn leave_stays_detached_and_context_reads_survive() {
 }
 
 #[test]
+fn age_is_soft_and_automatic_only_while_explicit_source_expiry_wins() {
+    let f = Fixture::new();
+    let mut rt = f.open();
+    let db = rusqlite::Connection::open(
+        brain_kb_worker::journal::journal_path(&f.binding.state_dir, &f.binding.project).unwrap(),
+    )
+    .unwrap();
+    for (key, summary, origin) in [
+        (
+            "test",
+            "Tests passed: cargo test cobalt",
+            "tool-observation",
+        ),
+        ("incident", "Incident: cobalt outage", "user"),
+        ("rule", "Always protect cobalt artifacts", "user"),
+    ] {
+        rt.journal_call("seed","put",&json!({"request":"task","input":{"kind":"memory","key":key,"expected":0,"operation":key,"summary":summary,"externalId":origin,"outcome":"observed","refs":[],"next":""}})).unwrap();
+    }
+    for (days, expected) in [(1, 0), (6, 0), (7, 1), (30, 1), (89, 1), (90, 2), (365, 2)] {
+        db.execute(
+            "UPDATE revisions SET created_at=datetime('now',?1)",
+            [format!("-{days} days")],
+        )
+        .unwrap();
+        let turn = rt
+            .begin_turn_with_origin("task", "pi", "pi-interactive", "cobalt")
+            .unwrap();
+        let trace = turn["trace"].as_array().unwrap();
+        assert_eq!(
+            trace.iter().filter(|r| r["demoted"] == true).count(),
+            expected
+        );
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0]["demoted"], false);
+        assert_eq!(
+            rt.tool("reader", "brain_recall", &json!({"query":"cobalt"}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    fs::write(
+        f.binding.kb_root.join("expired.md"),
+        "---\nstale_after: 2000-01-01\n---\nOld runbook",
+    )
+    .unwrap();
+    let src = rt
+        .tool(
+            "user",
+            "brain_read",
+            &json!({"type":"source","id":"expired.md"}),
+        )
+        .unwrap();
+    rt.tool("user","brain_checkpoint",&json!({"expected":0,"operation":"expired","summary":"Old runbook","next":"verify","outcome":"unknown","refs":[{"id":"expired.md","revision":src["revision"]}]})).unwrap();
+    let checkpoint = rt
+        .tool(
+            "user",
+            "brain_read",
+            &json!({"type":"entry","key":"checkpoint"}),
+        )
+        .unwrap();
+    assert_eq!(checkpoint["unavailableRefs"][0]["reason"], "stale");
+    assert_eq!(rt.command("user", "usage").unwrap()["citedReads"], 0);
+}
+
+#[test]
 fn checkpoint_refs_are_annotated_not_hidden() {
     let fixture = Fixture::new();
     let path = fixture.binding.kb_root.join("runbook.md");
@@ -466,6 +854,7 @@ fn checkpoint_refs_are_annotated_not_hidden() {
         )
         .unwrap();
     let revision = source["revision"].as_str().unwrap().to_owned();
+    assert_eq!(runtime.command("main", "usage").unwrap()["citedReads"], 0);
     let saved = runtime
         .tool(
             "main",
@@ -485,6 +874,7 @@ fn checkpoint_refs_are_annotated_not_hidden() {
         .tool("main", "brain_context", &json!({"query":"Recovery"}))
         .unwrap();
     assert_eq!(context["checkpoint"]["refsStatus"], "verified");
+    assert_eq!(runtime.command("main", "usage").unwrap()["citedReads"], 1);
     fs::write(&path, "# Recovery\nUse the revised procedure.\n").unwrap();
     let context = runtime
         .tool("main", "brain_context", &json!({"query":"Recovery"}))

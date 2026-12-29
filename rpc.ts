@@ -36,6 +36,7 @@ export class NativeClient {
   }
 
   get failed(): boolean { return this.dead !== undefined; }
+  get pid(): number | undefined { return this.child.pid; }
 
   private receive(chunk: string): void {
     if (this.discarding) {

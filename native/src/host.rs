@@ -27,7 +27,7 @@ pub fn digest(bytes: impl AsRef<[u8]>) -> String {
 
 fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
-        .or_else(|| {
+        .or({
             #[cfg(windows)]
             {
                 std::env::var_os("USERPROFILE")
@@ -123,6 +123,16 @@ pub fn initialize(
     capture: bool,
     extension: Option<&Path>,
 ) -> Result<PathBuf> {
+    initialize_for_host(worktree, kb_root, capture, extension, false)
+}
+
+fn initialize_for_host(
+    worktree: &Path,
+    kb_root: &Path,
+    capture: bool,
+    extension: Option<&Path>,
+    pi: bool,
+) -> Result<PathBuf> {
     let worktree = crate::canonical_path(worktree)?;
     let kb_root = crate::canonical_path(kb_root)?;
     if !worktree.is_dir() || !kb_root.is_dir() {
@@ -145,7 +155,9 @@ pub fn initialize(
         kb_root,
         conversation_memory: capture,
     };
-    let loader = worktree.join(".omp/extensions/second-brain.ts");
+    let loader = worktree
+        .join(if pi { ".pi" } else { ".omp" })
+        .join("extensions/second-brain.ts");
     let loader_content = extension
         .map(|p| -> Result<String> {
             let path = crate::canonical_path(p)?;
@@ -408,8 +420,16 @@ pub fn observe(event: &Value, cwd: &Path, session: &str) -> Option<Observation> 
                 return None;
             }
             terminal = true;
+            // Only the host may attach the revision of an immutable checkout.
+            // Never infer it from a command, its output or a later HEAD.
+            let revision = event
+                .get("revision")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| format!(" [revision:{}]", s.to_ascii_lowercase()))
+                .unwrap_or_default();
             format!(
-                "Tests {}: {command}",
+                "Tests {}: {command}{revision}",
                 if failed { "failed" } else { "passed" }
             )
         } else {
@@ -569,15 +589,23 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     match command {
         "init" => {
             if args.len() < 3 {
-                return Err("init WORKTREE KB_ROOT [--memory] [--extension FILE]".into());
+                return Err(
+                    "init WORKTREE KB_ROOT [--memory] [--pi-extension FILE | --extension FILE]"
+                        .into(),
+                );
             }
             let mut capture = false;
             let mut extension = None;
+            let mut pi = false;
             let mut index = 3;
             while index < args.len() {
                 match args[index].as_str() {
                     "--memory" => capture = true,
-                    "--extension" => {
+                    "--extension" | "--pi-extension" => {
+                        if extension.is_some() {
+                            return Err("choose one extension loader".into());
+                        }
+                        pi = args[index] == "--pi-extension";
                         index += 1;
                         extension =
                             Some(Path::new(args.get(index).ok_or("missing extension path")?));
@@ -588,7 +616,14 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             }
             println!(
                 "{}",
-                initialize(Path::new(&args[1]), Path::new(&args[2]), capture, extension)?.display()
+                initialize_for_host(
+                    Path::new(&args[1]),
+                    Path::new(&args[2]),
+                    capture,
+                    extension,
+                    pi
+                )?
+                .display()
             );
         }
         "config-path" if args.len() == 2 => {

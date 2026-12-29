@@ -16,6 +16,9 @@ path = "src/main.rs"
 name = "gitmark"
 path = "src/gitmark.rs"
 
+[features]
+semantic = []
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 libc = "0.2"

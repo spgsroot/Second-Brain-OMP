@@ -1,15 +1,14 @@
-Second Brain for OMP
-====================
+Second Brain for Pi and OMP
+===========================
 
 [Русский](README.md)
 
-Second Brain gives every OMP agent the same project memory. A resident Rust
+Second Brain gives Pi and OMP agents the same project memory. A resident Rust
 worker indexes Markdown, answers searches, prepares excerpts and owns the
-SQLite journal. The TypeScript files are transport and event adapters; they do not
-contain retrieval or access rules.
+SQLite journal. TypeScript adapters connect tools and host events.
 
 **Search is local; reading a result may not be.** `brain_read` sends the whole
-file, including metadata, to the model selected in OMP. Provider routing and
+file, including metadata, to the model selected in Pi or OMP. Provider routing and
 retention are configured outside this project. Do not put secrets or other
 people's personal data into shared memory.
 
@@ -114,7 +113,36 @@ these checks hides an existing file or journal record. A secret that already
 reached memory remains readable by every attached agent and can leave with a
 provider request. Pattern checks cannot find every secret.
 
-## Install
+## Install in upstream Pi
+
+Tested with Pi 1.12.0 and Node 22. From the plugin checkout, with `WORKTREE` and `KB_ROOT` pointing to existing directories:
+
+```bash
+cargo build --locked --release --manifest-path native/Cargo.toml
+PLUGIN_DIR="$(pwd -P)"
+"$PLUGIN_DIR/native/target/release/gitmark" brain init "$WORKTREE" "$KB_ROOT" \
+  --memory --pi-extension "$PLUGIN_DIR/pi-extension.ts"
+cd "$WORKTREE" && pi
+```
+
+Trust the project before loading `.pi/extensions/second-brain.ts`. Check `/brain status`. For an existing OMP binding, skip init and run `pi -e "$PLUGIN_DIR/pi-extension.ts"` in the bound directory. `PI_BRAIN_BINDING` takes precedence over `OMP_BRAIN_BINDING`; configured worktrees must match the working directory. Do not load both entry points. Remove the loader or omit `-e` to disable Pi integration without deleting data.
+
+- Runtime recall and context searches combine literal results with a second channel of related terms. The best direct hit stays first. The standalone GitMark search is unchanged. Add project terminology to the built-in English/Russian concepts with `export PI_BRAIN_CONCEPTS='[["aurora","polar","север"]]'` (up to 256 groups of 2–16 alphanumeric words, 2–64 characters each).
+- Optional `PI_BRAIN_VECTORS=/absolute/path/terms.vec` loads a local UTF-8 word2vec text file with a `count dimensions` header (2–1024 dimensions; first 50,000 rows or 16 million coordinates, whichever comes first). Up to six neighbors of the mean of up to 12 normalized query word vectors with cosine similarity ≥ 0.65 expand the query. This is word-level retrieval, not sentence embeddings. No downloads or embedding service. Invalid vectors fall back to FTS and concept groups.
+- `/brain preview` reports channels, ages, selection/skip reasons and last/total turn bytes without printing prompts or notes. The transient block is limited to 2,048 UTF-8 bytes per model call including the header. This block reaches the model but is not appended to Pi session history. Set `PI_BRAIN_RECALL=manual` to skip automatic journal lookup and checkpoint reference checks at turn start. Explicit search, capture with `--memory` and opt-out handling are independent. `/brain leave` detaches the task, not explicit reads. Worker restart restores selection and opt-out but not old evidence.
+- Only `--memory` enables automatic capture: a single `Remember: …` or `Запомни: …` line from unmodified interactive input, plus grounded terminal `cargo test`, `bun test`, `pytest` and `gh run view ID --json databaseId,status,conclusion` results on interactive or RPC turns. No raw test output, background summaries or extra provider calls. Sensitive turns, indirect prompts and detached tasks do not auto-save. “Do not remember” pauses writes for this session. Explicit tools still work without `--memory`.
+- `brain_remember {}` stores the sole current observation; supply `receipt` if ambiguous. Use `quote` for exact user text, or `note` plus evidence for a paraphrase. A `brain_checkpoint` with just `summary` and `next` works when the summary matches current evidence. Defaults include unknown outcome, a retry key and the version last read; read the checkpoint before updating.
+- Repeated observations or notes with identical evidence and basis reuse the original record in the same transaction and request. Pass → fail → pass remains three events. No destructive merging across requests, paraphrases or existing journal history.
+
+Run `node tools/pi-smoke.mjs /path/to/node_modules/@earendil-works/pi-coding-agent` after building to test the real loader and worker with temporary data, without a provider.
+
+Pi prioritizes only the selected task’s checkpoint and suppresses versions still visible in successful tool responses. `/brain usage` counts read Markdown revisions subsequently cited in verified checkpoints, not displays. Test observations describe past runs, not the current checkout. In immutable jobs only, set `PI_BRAIN_REVISION` to the tested full commit SHA. Repeated independent evidence for that revision updates `confirmations` and `lastConfirmed`; replaying an RPC does not.
+
+For a mutable decision, pass an exact direct user `quote`, `decision: "build/package_manager"`, `expected: 0` and an operation UUID to `brain_remember`. Before replacing it, call `brain_read` with `{"type":"entry","request":"project-decisions","key":"build/package_manager"}` and use its version as `expected`. Compare both values on conflict; reuse the same operation UUID on timeout.
+
+From a checkout, run `bun tools/handoff-eval.ts --memory` for the 200-task corpus and `bun bench/perf/turn-overhead.ts 20000` for a broad-match stress test. The optional local fragment encoder is an experimental source-only adapter, not enabled by the package.
+
+## Install in OMP
 
 Requirements: Rust with Cargo to build the binaries. The OMP adapter runs in
 OMP's Bun host. The standalone `gitmark` binary needs neither Python nor Bun

@@ -7,6 +7,11 @@ import {openJournal} from '../journal';
 import {openKb} from '../kb';
 import type {Kb} from '../contracts';
 
+if (process.argv.includes('--memory')) {
+  await import('./memory-eval');
+  process.exit(process.exitCode ?? 0);
+}
+
 const records=[
   ['atlas','Atlas staging rollback','Release 418 started, final outcome unknown.','Inspect job 418 before another deployment.','unknown'],
   ['vega','Vega sandbox rollback','The deployment stopped during verification.','Check the Vega canary revision.','unknown'],
