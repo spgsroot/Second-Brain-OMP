@@ -208,7 +208,7 @@ static TOKEN_STATUS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\p{L}\p{N}_])(?:список\s+токенов\s+(?:ист[её]к|обновл[её]н)|токены\s+(?:истекли|отозваны|обновлены)|tokens\s+(?:(?:have|were)\s+)?(?:expired|revoked|rotated))\s*[.!?]?\s*$").expect("token status prose")
 });
 static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:bearer|basic)\s+[\w.+/=-]{8,}|(?:sk-|gh[pousr]_|glpat-|xox[baprs]-|AKIA|AIza|eyJ)[\w.-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|://[^\s/]+:[^\s/]+@|(?:^|[^\p{L}\p{N}_])(?:[\p{L}\p{N}]+[_-])*(?:password|passwd|passphrase|pwd|secret(?:[ _-]?(?:key|access[ _-]?key))?|client[ _-]?secret|private[ _-]?key|api[ _-]?key|access[ _-]?key)\s*[:=]\s*\S+|(?:^|[^\p{L}\p{N}_])(?:password|passwd|passphrase|pwd|secret|пароль|секрет)\s+(?:is|was)\s+\S+").expect("credential pattern")
+    Regex::new(r"(?i)(?:bearer|basic)\s+[\w.+/=-]{8,}|(?:sk-|gh[pousr]_|glpat-|xox[baprs]-|AKIA|AIza|eyJ)[\w.-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY|://[^\s/]+:[^\s/]+@|(?:^|[^\p{L}\p{N}_])(?:[\p{L}\p{N}]+[_-])*(?:пароль|секрет|password|passwd|passphrase|pwd|secret(?:[ _-]?(?:key|access[ _-]?key))?|client[ _-]?secret|private[ _-]?key|api[ _-]?key|access[ _-]?key)\s*[:=]\s*\S+|(?:^|[^\p{L}\p{N}_])(?:password|passwd|passphrase|pwd|secret|пароль|секрет)\s+(?:is|was)\s+\S+").expect("credential pattern")
 });
 static TOKEN_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\p{L}\p{N}_])(?:[\p{L}\p{N}]+[_-])*tokens?\s*[:=]\s*\S+|токен\p{L}*\s*[:=]\s*\S+").expect("token assignment")
@@ -317,6 +317,15 @@ static SOURCE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 static TEST_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:bun test|cargo test|pytest)(?: [\w./-]+)*$").expect("test command")
 });
+static CARGO_CHECK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^cargo (?:build|check|clippy)(?: [\w./-]+)*$").expect("cargo verification command")
+});
+static RUST_DIAGNOSTIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^error\[(E[0-9]{4})\]:").expect("rustc diagnostic code"));
+static CARGO_FINISHED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*Finished (?:`(?:dev|release)`|dev|release) profile\b")
+        .expect("cargo completion")
+});
 static TEST_FAILED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b[1-9]\d* (?:fail|failed|errors?)\b").expect("test failures")
 });
@@ -332,27 +341,39 @@ static TOOL_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
 static DATABASE_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""databaseId"\s*:\s*\d+"#).expect("database id"));
 
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
-                }
-            }
-            _ => out.push(component.as_os_str()),
-        }
+fn observable_path(input: &Value, cwd: &Path) -> Option<String> {
+    let captures = SOURCE_PATH.captures(input.get("path")?.as_str()?)?;
+    let path = Path::new(captures.get(1)?.as_str());
+    let root = fs::canonicalize(cwd).ok()?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    // Resolve the actual operand, never a lexical simplification across a link.
+    if absolute.components().any(|c| c == Component::ParentDir) {
+        return None;
     }
-    out
+    let canonical = fs::canonicalize(&absolute).ok()?;
+    if canonical != absolute || !canonical.is_file() {
+        return None;
+    }
+    let relative = canonical.strip_prefix(&root).ok()?;
+    if relative.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with('.') || name == "node_modules" || name == "target"
+    }) {
+        return None;
+    }
+    let name = relative.to_str()?;
+    (name.len() <= 160 && safe_note(name)).then(|| name.to_owned())
 }
 
 /// The adapter calls this only from host tool_result events, never model arguments.
 pub fn observe(event: &Value, cwd: &Path, session: &str) -> Option<Observation> {
     let tool = event.get("toolName")?.as_str()?;
     let call_id = event.get("toolCallId")?.as_str()?;
-    if !matches!(tool, "bash" | "read") || !CALL_ID.is_match(call_id) {
+    if !matches!(tool, "bash" | "read" | "edit" | "write") || !CALL_ID.is_match(call_id) {
         return None;
     }
     let body = event
@@ -380,43 +401,60 @@ pub fn observe(event: &Value, cwd: &Path, session: &str) -> Option<Observation> 
         if is_error || sensitive(&body) {
             return None;
         }
-        let captures = SOURCE_PATH.captures(input.get("path")?.as_str()?)?;
-        let path = Path::new(captures.get(1)?.as_str());
-        let root = fs::canonicalize(cwd).ok()?;
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        };
-        let normalized = normalize_path(&absolute);
-        let canonical = fs::canonicalize(&normalized).ok()?;
-        if canonical != normalized {
-            return None;
-        }
-        let relative = canonical.strip_prefix(&root).ok()?;
-        if relative.as_os_str().is_empty()
-            || relative.components().any(|c| {
-                c.as_os_str().to_string_lossy().starts_with('.') || c.as_os_str() == "node_modules"
-            })
-        {
-            return None;
-        }
-        let name = relative.to_str()?;
-        if !safe_note(name) {
-            return None;
-        }
+        let name = observable_path(input, cwd)?;
         format!("Read {name}; result sha256 {}", digest(body.as_bytes()))
+    } else if matches!(tool, "edit" | "write") {
+        // A successful tool event proves an operation, not that a defect is fixed.
+        if is_error || sensitive(&body) {
+            return None;
+        }
+        let name = observable_path(input, cwd)?;
+        terminal = true;
+        let action = if tool == "edit" { "Edited" } else { "Wrote" };
+        format!("{action} source file: {name}")
     } else {
         let command = input.get("command")?.as_str()?.trim();
         if command.len() > 160 {
             return None;
         }
-        if TEST_COMMAND.is_match(command) {
-            if !safe_note(command) || sensitive(&body) {
+        let tests = TEST_COMMAND.is_match(command);
+        let verification = CARGO_CHECK.is_match(command);
+        if tests || verification {
+            // The grammar excludes shell syntax. Reject absolute or escaping
+            // operands so an external manifest is not attributed to this project.
+            let root = fs::canonicalize(cwd).ok()?;
+            let skip = if command.starts_with("pytest") { 1 } else { 2 };
+            let out_of_scope = command.split_whitespace().skip(skip).any(|word| {
+                let mut path = root.clone();
+                Path::new(word)
+                    .components()
+                    .any(|component| match component {
+                        Component::CurDir => false,
+                        Component::Normal(part) => {
+                            path.push(part);
+                            // An operand can also be a flag or a test name, not a file.
+                            match fs::symlink_metadata(&path) {
+                                Ok(meta) => meta.is_symlink(),
+                                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                            }
+                        }
+                        _ => true,
+                    })
+            });
+            if out_of_scope || !safe_note(command) || sensitive(&body) {
                 return None;
             }
-            let failed = TEST_FAILED.is_match(&body);
-            if !failed && (is_error || !TEST_PASSED.is_match(&body)) {
+            let code = (is_error && command.starts_with("cargo "))
+                .then(|| RUST_DIAGNOSTIC.captures(&body).and_then(|m| m.get(1)))
+                .flatten();
+            let failed = is_error && (code.is_some() || (tests && TEST_FAILED.is_match(&body)));
+            let passed = !is_error
+                && if tests {
+                    !TEST_FAILED.is_match(&body) && TEST_PASSED.is_match(&body)
+                } else {
+                    CARGO_FINISHED.is_match(&body)
+                };
+            if !failed && !passed {
                 return None;
             }
             terminal = true;
@@ -428,8 +466,12 @@ pub fn observe(event: &Value, cwd: &Path, session: &str) -> Option<Observation> 
                 .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(|s| format!(" [revision:{}]", s.to_ascii_lowercase()))
                 .unwrap_or_default();
+            let kind = if tests { "Tests" } else { "Verification" };
+            let diagnostic = code
+                .map(|code| format!(" [diagnostic:{}]", code.as_str()))
+                .unwrap_or_default();
             format!(
-                "Tests {}: {command}{revision}",
+                "{kind} {}: {command}{diagnostic}{revision}",
                 if failed { "failed" } else { "passed" }
             )
         } else {
@@ -529,6 +571,8 @@ mod tests {
             "ACCESS_KEY=fixture-123456",
             "pwd=fixture-123456",
             "password: fixture-123456",
+            "пароль: пример-для-теста",
+            "секрет=пример-для-теста",
             "The password is hunter2",
             "phone +1 (555) 123-4567",
             "Authorization: Bearer abcdefghijkl",
@@ -556,6 +600,15 @@ mod tests {
         assert!(failed.terminal);
         assert!(bash("bun test parser.test.ts", "1 pass, 0 fail", true).is_none());
         assert!(bash("bun test | cat", "1 pass", false).is_none());
+        assert!(bash("bun test ../other/fixture.test.ts", "1 pass", false).is_none());
+        assert!(bash("bun test /other/fixture.test.ts", "1 pass", false).is_none());
+        assert!(bash("bun test", "1 pass, 1 fail", false).is_none());
+        let diagnostic = "error[E0308]: types disagree\nraw compiler detail";
+        assert_eq!(
+            bash("cargo check", diagnostic, true).unwrap().source,
+            "Verification failed: cargo check [diagnostic:E0308]"
+        );
+        assert!(bash("cargo check", diagnostic, false).is_none());
         let command = "gh run view 12345678901 --json databaseId,status,conclusion";
         let body = r#"{"databaseId":12345678901,"status":"completed","conclusion":"failure"}"#;
         assert!(bash(command, body, false).unwrap().terminal);

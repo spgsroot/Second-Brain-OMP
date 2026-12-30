@@ -35,9 +35,12 @@ const definitions: [string, string, TSchema][] = [
 ];
 
 type State = {session: string; selected: string | null; paused: boolean; detached: boolean};
-type Save = {key: string; request: string; consolidated: boolean};
-type Turn = {instructions: string; recent: Recall[]; trace?: Trace[]; paused: boolean; automatic?: Save};
-type Observation = {receipt: string; source: string; automatic?: Save};
+type Commit = {key: string; request: string; consolidated?: boolean; decision?: boolean; saved: true};
+type Save = Commit | {saved: false; reason: string};
+type Turn = {instructions: string; recent: Recall[]; trace?: Trace[]; paused: boolean; automatic?: Save;
+  confirmation?: {challenge: string; quote: string}; restored?: string; recovery?: string;
+  captureReason?: string; readStatus?: string};
+type Observation = {receipt: string; source: string; automatic?: Save; checkpoint?: Save};
 const stateType = 'second-brain-scope-v1';
 
 function restore(ctx: ExtensionContext): State {
@@ -77,6 +80,7 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
   let ready: Promise<void> | undefined;
   let cwd: string | undefined;
   let active = false;
+  let generation = 0;
   let warned = false;
   let input: {text: string; source: string} | undefined;
   let project = '';
@@ -84,14 +88,27 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
   let trace: Trace[] = [];
   let block = history([]);
   let totalBytes = 0;
+  let diagnostics: {read?: string; capture?: string; recovery?: string; write?: string; observation?: string; error?: string} = {};
   function resetHistory() {
     recent = []; trace = []; block = history([]); totalBytes = 0;
+    diagnostics = {};
+  }
+
+  // Recall precedes capture (and RPC confirmation). Do not send the previous
+  // version to the model on the very turn that replaced or resolved it.
+  function invalidate(commit: Commit) {
+    const index = recent.findIndex(row => row.request === commit.request && row.key === commit.key);
+    if (index < 0) return;
+    recent.splice(index, 1);
+    trace.splice(index, 1);
+    block = history(recent, trace);
   }
 
   async function close() {
     const old = client;
     client = ready = cwd = undefined;
     active = false;
+    generation++;
     resetHistory();
     project = '';
     const cache = semantic;
@@ -105,9 +122,11 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     pi.appendEntry(stateType, state);
   }
   function warning(ctx: ExtensionContext, error: unknown) {
+    const code = (error as {code?: unknown} | undefined)?.code;
+    diagnostics.error = typeof code === 'string' && /^[a-z_]{1,48}$/.test(code) ? code : 'unavailable';
     if (warned) return;
     warned = true;
-    ctx.ui.notify(`Second Brain: ${error instanceof Error ? error.message : String(error)}. Check the worker build and project binding.`, 'warning');
+    ctx.ui.notify(`Second Brain: ${diagnostics.error}. Check the worker build and project binding; see /brain preview.`, 'warning');
   }
   async function call<T>(ctx: ExtensionContext, cmd: string, data: Record<string, unknown> = {}): Promise<T> {
     if (!ctx.isProjectTrusted()) throw new Error('Project trust required');
@@ -131,8 +150,8 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     }
     const current = client;
     try { await ready; } catch (error) { if (client === current) await close(); throw error; }
-    if (current !== client) throw new Error('Memory session changed');
-    if (!active && (cmd === 'runtime_observe' || (cmd === 'pi_tool' && ['brain_remember','brain_checkpoint','brain_propose'].includes(String(data.name))))) {
+    if (current !== client || !ctx.isProjectTrusted()) throw new Error('Memory scope changed');
+    if (!active && (cmd === 'runtime_observe' || cmd === 'runtime_confirm_rpc_quote' || (cmd === 'pi_tool' && ['brain_remember','brain_checkpoint','brain_propose'].includes(String(data.name))))) {
       throw new Error('Current evidence expired; wait for the next user turn');
     }
     try {
@@ -186,8 +205,8 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
   pi.registerCommand('brain', {description: 'status | new | use REQUEST | leave | list | retract KEY VERSION [OPERATION] | export | preview | usage' + (factory ? ' | index' : ''),
     async handler(args, ctx) {
       if (args.trim() === 'preview') {
-        if (!ctx.isProjectTrusted()) return;
-        ctx.ui.notify(`${block.bytes}/${budget} bytes; turn ${totalBytes} bytes\n${block.stats.length ? JSON.stringify(block.stats) : 'No automatic history for this turn.'}`, 'info');
+        if (!ctx.isProjectTrusted()) {ctx.ui.notify('Second Brain: project-untrusted', 'info'); return;}
+        ctx.ui.notify(`${block.bytes}/${budget} bytes; turn ${totalBytes} bytes\n${block.stats.length ? JSON.stringify(block.stats) : 'No automatic history for this turn.'}\n${JSON.stringify(diagnostics)}`, 'info');
         return;
       }
       if (factory && args.trim() === 'index') {
@@ -204,6 +223,7 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
         save({selected: result.selected ?? null, detached: args.trim() === 'leave'});
         resetHistory();
         active = false;
+        generation++;
       }
       if (/^retract\s/.test(args.trim())) {
         resetHistory();
@@ -213,14 +233,27 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     },
   });
   pi.on('input', async (event, ctx) => {
+    generation++;
     input = event.streamingBehavior ? undefined : {text: event.text, source: event.source};
-    if (event.streamingBehavior && ctx.isProjectTrusted()) {
+    // Check possible privacy directives before any downstream input transform.
+    // The worker owns the actual grammar; this is only a conservative prefilter.
+    const directPrivacy = ['rpc','interactive'].includes(event.source) && /(?:\bdo\s+not\b|\bdon['’]t\b|не\s+)/iu.test(event.text);
+    if ((event.streamingBehavior || directPrivacy) && ctx.isProjectTrusted()) {
       active = false;
       resetHistory();
       try {
         const result = await call<{paused: boolean}>(ctx, 'runtime_interrupt', {prompt: event.text});
         save({paused: result.paused});
-      } catch (error) { warning(ctx, error); }
+        if (result.paused) diagnostics.capture = 'opt-out';
+      } catch (error) {
+        // If privacy classification fails, a restarted worker must not resume
+        // writing before the user starts a new session.
+        if (directPrivacy && state?.session === ctx.sessionManager.getSessionId()) {
+          save({paused: true});
+          await close();
+        }
+        warning(ctx, error);
+      }
     }
     return {action: 'continue'};
   });
@@ -231,27 +264,48 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     resetHistory();
     active = false;
     if (!ctx.isProjectTrusted()) return;
-    const agentKind = source === 'interactive' ? 'pi-interactive' : source === 'rpc' ? 'pi-rpc' : 'pi-indirect';
+    const agentKind = source === 'interactive' ? 'pi-interactive' : source === 'rpc' && ctx.mode === 'rpc' ? 'pi-rpc' : 'pi-indirect';
     try {
       const autoRecall = process.env.PI_BRAIN_RECALL !== 'manual';
       const turn = await call<Turn>(ctx, 'runtime_turn', {prompt, agentKind, autoRecall});
-      save({paused: turn.paused, ...(turn.automatic ? {selected: turn.automatic.request} : {})});
+      save({paused: turn.paused, ...(turn.restored ? {selected: turn.restored} : {})});
+      diagnostics = {read:turn.readStatus, capture:turn.captureReason, recovery:turn.recovery, write:'none'};
       active = !!prompt;
       warned = false;
-      if (turn.automatic) {
-        ctx.ui.notify(`Second Brain: saved ${turn.automatic.key}`, 'info');
-        if (factory) experiment(ctx)?.changed(turn.automatic);
+      let saved = turn.automatic;
+      if (agentKind === 'pi-rpc' && turn.confirmation && !turn.paused) {
+        const {challenge, quote} = turn.confirmation;
+        const issued = generation;
+        const session = ctx.sessionManager.getSessionId();
+        const accepted = await ctx.ui.confirm('Second Brain: save to project memory?', quote, {timeout: 15_000});
+        if (generation !== issued || session !== ctx.sessionManager.getSessionId() || !active || !ctx.isProjectTrusted()) return;
+        if (accepted === true) {
+          saved = await call<Save>(ctx, 'runtime_confirm_rpc_quote', {challenge});
+          if (generation !== issued || session !== ctx.sessionManager.getSessionId()) return;
+        } else {
+          diagnostics.write = 'rpc-not-confirmed';
+        }
+      }
+      if (saved?.saved) {
+        diagnostics.write = saved.consolidated ? 'consolidated' : 'saved';
+        if (!saved.decision) save({selected: saved.request});
+        ctx.ui.notify(`Second Brain: saved ${saved.key}`, 'info');
+        if (factory) experiment(ctx)?.changed(saved);
+      } else if (saved) {
+        diagnostics.write = saved.reason;
+        ctx.ui.notify(`Second Brain: not saved (${saved.reason})`, 'info');
       }
       event.systemPromptOptions.appendSystemPrompt = [event.systemPromptOptions.appendSystemPrompt, turn.instructions].filter(Boolean).join('\n\n');
       // Older workers ignore autoRecall. Keep the adapter guard for them.
       if (autoRecall) {
         recent = turn.recent;
         trace = turn.trace ?? [];
+        if (saved?.saved && !saved.consolidated) invalidate(saved);
         if (factory && prompt && !state?.detached && !turn.paused && recent.length < 5 && !recent.some(r=>r.key !== 'checkpoint')) {
           const owner = client;
           const hits = await experiment(ctx)?.search('entry',prompt,true) ?? [];
           if (client !== owner || !active) return;
-          for (const hit of hits.slice(0,5-recent.length)) {
+          for (const hit of hits.filter(row => row.source !== 'agent-hypothesis').slice(0,5-recent.length)) {
             recent.push(hit);trace.push({channel:'semantic',ageSeconds:null});
           }
         }
@@ -267,19 +321,29 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     return {messages: [...event.messages, {role: 'custom' as const, customType: 'brain-recall', content: block.content, display: false, timestamp: 0}]};
   });
   pi.on('tool_result', async (event, ctx) => {
-    if (!active || !['read','bash'].includes(event.toolName) || !ctx.isProjectTrusted()) return;
+    if (!active || !['read','bash','edit','write'].includes(event.toolName) || !ctx.isProjectTrusted()) return;
     const content = event.content.filter(part => part.type === 'text');
-    if (content.reduce((n, part) => n + Buffer.byteLength(part.text), 0) > 256_000) return;
+    if (content.reduce((n, part) => n + Buffer.byteLength(part.text), 0) > 256_000) {
+      diagnostics.observation = 'oversized'; return;
+    }
     try {
       const {toolName, toolCallId, input, isError} = event;
-      const result = await call<Observation | null>(ctx, 'runtime_observe', {event: {toolName, toolCallId, input, isError, content, revision: process.env.PI_BRAIN_REVISION}});
-      if (!result) return;
+      // Only pass the selector, never edits, write bodies or other tool arguments.
+      const selector = toolName === 'bash' ? {command: input.command} : {path: input.path};
+      const result = await call<Observation | null>(ctx, 'runtime_observe', {event: {toolName, toolCallId, input: selector, isError, content, revision: process.env.PI_BRAIN_REVISION}});
+      if (!result) {diagnostics.observation = 'unsupported-or-excluded'; return;}
+      diagnostics.observation = result.automatic?.saved ? (result.automatic.consolidated ? 'consolidated' : 'saved') : 'receipt-only';
+      if (result.checkpoint) diagnostics.observation = result.checkpoint.saved ? 'checkpointed' : result.checkpoint.reason;
+      if (result.checkpoint?.saved && !result.checkpoint.consolidated) invalidate(result.checkpoint);
       const saved = result.automatic;
-      if (saved) {save({selected: saved.request}); if (factory) experiment(ctx)?.changed(saved);}
-      const status = saved ? `\nMemory ${saved.consolidated ? 'consolidated' : 'saved'}: ${saved.key}` : '';
+      const selected = saved?.saved ? saved : result.checkpoint?.saved ? result.checkpoint : undefined;
+      if (selected) save({selected: selected.request});
+      if (saved?.saved && factory) experiment(ctx)?.changed(saved);
+      const status = saved?.saved ? `\nMemory ${saved.consolidated ? 'consolidated' : 'saved'}: ${saved.key}` : '';
       return {content: [...event.content, {type: 'text' as const, text: `Project memory evidence: ${result.source}\nreceipt: ${result.receipt}${status}`}]};
     } catch (error) { warning(ctx, error); }
   });
+  pi.on('agent_end', () => { active = false; generation++; });
   pi.on('session_compact', () => { resetHistory(); });
   pi.on('session_tree', async () => { await close(); state = input = undefined; });
   pi.on('session_shutdown', async () => { await close(); state = input = undefined; });

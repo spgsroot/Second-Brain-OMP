@@ -315,6 +315,20 @@ impl Journal {
         })
     }
 
+    // No global latest-wins rule: callers may resume only a unique live task.
+    pub(crate) fn pending_checkpoints(&self) -> crate::Result<Vec<Entry>> {
+        self.with_inner(|inner| {
+            ensure_authority(inner, &self.log_path, &self.project)?;
+            let mut stmt = inner.conn.prepare_cached(
+                "SELECT * FROM head WHERE key='auto-checkpoint' AND kind='checkpoint' \
+                 AND status='live' AND external_id IN ('auto-pending','auto-pending-rpc') \
+                 AND unixepoch(created_at) >= unixepoch('now','-14 days') LIMIT 2",
+            )?;
+            let rows = stmt.query_map([], to_entry)?;
+            collect_entries(rows)
+        })
+    }
+
     pub fn recall(&self, query: &str) -> crate::Result<Vec<Entry>> {
         self.with_inner(|inner| {
             ensure_authority(inner, &self.log_path, &self.project)?;
@@ -630,6 +644,16 @@ fn setup_database(
     inner.conn.pragma_update(None, "synchronous", "FULL")?;
     init_schema(&mut inner.conn, project, deadline)?;
     inner.fts = index_memory(inner, deadline)?;
+    let checkpoint_index: bool = inner.conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='auto_checkpoint_key')",
+        [], |row| row.get(0),
+    )?;
+    if !checkpoint_index {
+        in_write_tx(&mut inner.conn, deadline, |tx| {
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS auto_checkpoint_key ON revisions(key,request,version DESC) WHERE key='auto-checkpoint'")?;
+            Ok(())
+        })?;
+    }
     // A clean open must not take BEGIN IMMEDIATE just to discover that the
     // authoritative log and the stored watermark already agree.
     if !authority_in_sync(inner, log_path, project)? {
@@ -649,6 +673,23 @@ fn setup_database(
         }
     }
     Ok(())
+}
+
+// A diagnostic describes a failed run, not a different command. Keep the
+// revision in the identity; preserve the complete summary for the comparison.
+fn check_identity(summary: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (kind, tail) = summary.split_once(' ')?;
+    if !matches!(kind, "Tests" | "Verification") {
+        return None;
+    }
+    let details = tail
+        .strip_prefix("passed: ")
+        .or_else(|| tail.strip_prefix("failed: "))?;
+    let (run, revision) = details
+        .split_once(" [revision:")
+        .map_or((details, None), |(run, rev)| (run, Some(rev)));
+    let command = run.split_once(" [diagnostic:").map_or(run, |(cmd, _)| cmd);
+    Some((kind, command, revision))
 }
 
 // Consolidate within one request, under the same writer lock as insertion.
@@ -684,20 +725,30 @@ fn equivalent_memory(
             )
             .optional()?);
     }
-    let opposite = if let Some(command) = input.summary.strip_prefix("Tests passed: ") {
-        format!("Tests failed: {command}")
-    } else if let Some(command) = input.summary.strip_prefix("Tests failed: ") {
-        format!("Tests passed: {command}")
-    } else {
-        input.summary.clone()
-    };
-    let previous = conn.prepare_cached(
+    let identity = check_identity(&input.summary);
+    let mut statement = conn.prepare_cached(
         "SELECT h.* FROM events e JOIN head h ON h.request=e.request AND h.key=e.key AND h.version=e.version
-         WHERE e.request=?1 AND h.kind='memory' AND h.status='live' AND h.summary IN (?2,?3)
+         WHERE e.request=?1 AND h.kind='memory' AND h.status='live'
+         AND (h.summary=?2 OR (?3 IS NOT NULL AND instr(h.summary, ?3)>0))
          AND h.external_id='tool-observation' AND json_extract(h.provenance,'$.source')=h.summary
-         AND json_extract(h.provenance,'$.basis')='tool-observation' ORDER BY e.seq DESC LIMIT 1"
-    )?.query_row(params![request,input.summary,opposite], to_entry).optional()?;
-    Ok(previous.filter(|p| p.summary == input.summary && p.outcome == input.outcome))
+         AND json_extract(h.provenance,'$.basis')='tool-observation' ORDER BY e.seq DESC"
+    )?;
+    let mut rows = statement.query(params![
+        request,
+        input.summary,
+        identity.map(|(_, command, _)| command)
+    ])?;
+    while let Some(row) = rows.next()? {
+        let summary: String = row.get("summary")?;
+        if summary == input.summary {
+            let previous = to_entry(row)?;
+            return Ok((previous.outcome == input.outcome).then_some(previous));
+        }
+        if identity.is_some() && check_identity(&summary) == identity {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 fn put_inner(

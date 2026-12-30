@@ -74,7 +74,8 @@ fn pi_filters_checkpoints_before_limiting_and_keeps_manual_search_complete() {
         .begin_turn_with_origin("reader", "pi", "pi-rpc", "cobalt")
         .unwrap();
     let rows = turn["recent"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
+    // Five identical memory items across independent tasks need one model slot.
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["request"], "task-6");
     assert!(rows[1..].iter().all(|r| r["key"] == "fact"));
     assert_eq!(turn["trace"][0]["channel"], "checkpoint");
@@ -107,7 +108,7 @@ fn pi_automatic_writes_require_consent_direct_input_and_safe_evidence() {
     let mut f = Fixture::new();
     f.binding.conversation_memory = true;
     let mut runtime = f.open();
-    runtime
+    let rpc = runtime
         .begin_turn_with_origin(
             "pi-test",
             "pi",
@@ -115,6 +116,8 @@ fn pi_automatic_writes_require_consent_direct_input_and_safe_evidence() {
             "remember: rpc is not direct user input",
         )
         .unwrap();
+    assert_eq!(rpc["confirmation"]["quote"], "rpc is not direct user input");
+    assert!(rpc.get("automatic").is_none());
     assert_eq!(
         runtime.tool("reader", "brain_recall", &json!({})).unwrap(),
         json!([])
@@ -125,6 +128,7 @@ fn pi_automatic_writes_require_consent_direct_input_and_safe_evidence() {
         .unwrap();
     assert_eq!(obs["terminal"], false);
     assert!(obs.get("automatic").is_none());
+    assert_eq!(obs["checkpoint"]["key"], "auto-progress");
     runtime.command_scoped("pi-test", "pi", "leave").unwrap();
     runtime
         .begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Запомни: detached task")
@@ -132,9 +136,172 @@ fn pi_automatic_writes_require_consent_direct_input_and_safe_evidence() {
     assert!(pi_observe(&mut runtime, &f.root, "detached", true)
         .get("automatic")
         .is_none());
+    let rows = runtime.tool("reader", "brain_recall", &json!({})).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["outcome"], "unknown");
+    assert_eq!(rows[0]["quote"], "GitHub Actions run 42: queued");
+}
+
+#[test]
+fn pi_rpc_confirmation_is_bound_to_the_pending_turn_and_does_not_grant_direct_origin() {
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut rt = f.open();
+    let turn = |rt: &mut Runtime, text| {
+        rt.begin_turn_with_origin("rpc", "pi", "pi-rpc", text)
+            .unwrap()
+    };
+    let first = turn(&mut rt, "Remember: old queue design");
+    let next = turn(&mut rt, "Remember: new queue design");
+    let old = first["confirmation"]["challenge"].as_str().unwrap();
+    let live = next["confirmation"]["challenge"].as_str().unwrap();
+    assert!(rt.confirm_rpc_quote("rpc", "pi", old).is_err());
+    assert!(rt.confirm_rpc_quote("other", "pi", live).is_err());
+    let saved = rt.confirm_rpc_quote("rpc", "pi", live).unwrap();
+    assert_eq!(saved["source"], "rpc-ui-confirmed");
+    assert!(rt.confirm_rpc_quote("rpc", "pi", live).is_err());
+    assert!(rt.tool_scoped("rpc", "pi", "brain_remember", &json!({
+        "quote":"new queue design","decision":"queue/design","expected":0,"operation":uuid().unwrap()
+    })).is_err());
     assert_eq!(
-        runtime.tool("reader", "brain_recall", &json!({})).unwrap(),
-        json!([])
+        rt.tool("reader", "brain_recall", &json!({"query":"queue"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for text in ["не запоминай", "Remember: another design"] {
+        assert!(turn(&mut rt, text).get("confirmation").is_none());
+    }
+}
+
+#[test]
+fn pi_pending_recovery_is_versioned_unambiguous_and_revocable() {
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut a = f.open();
+    let mut b = f.open();
+    let start = |rt: &mut Runtime, id, text| {
+        rt.begin_turn_with_origin(id, "pi", "pi-interactive", text)
+            .unwrap()
+    };
+    let put = start(
+        &mut a,
+        "owner",
+        "Pending: Cobalt migration; next: inspect schema",
+    );
+    assert_eq!(put["automatic"]["version"], 1);
+    let resumed = start(&mut b, "new", "continue");
+    assert_eq!(resumed["restored"], "owner");
+    assert_eq!(resumed["recent"][0]["next"], "inspect schema");
+    assert_eq!(
+        start(
+            &mut a,
+            "owner",
+            "Pending: Cobalt migration; next: verify fixtures"
+        )["automatic"]["reason"],
+        "checkpoint-version-conflict"
+    );
+    assert_eq!(
+        start(
+            &mut b,
+            "new",
+            "Pending@1: Cobalt migration; next: verify fixtures"
+        )["automatic"]["version"],
+        2
+    );
+    start(&mut a, "other", "Pending: Quartz audit; next: read logs");
+    let ambiguous = start(&mut b, "fresh", "continue");
+    assert_eq!(ambiguous["recovery"], "ambiguous-checkpoints");
+    assert!(ambiguous["recent"].as_array().unwrap().is_empty());
+    assert_eq!(
+        start(&mut b, "new", "Resolved@2: Cobalt migration")["automatic"]["version"],
+        3
+    );
+    assert_eq!(start(&mut a, "later", "continue")["restored"], "other");
+    a.command_scoped("other", "pi", "retract auto-checkpoint 1")
+        .unwrap();
+    assert_eq!(
+        start(&mut b, "newest", "continue")["recovery"],
+        "no-pending-checkpoint"
+    );
+}
+
+#[test]
+fn pi_decisions_and_retracted_progress_keep_only_live_evidence() {
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut rt = f.open();
+    let start = |rt: &mut Runtime, text| {
+        rt.begin_turn_with_origin("pi-test", "pi", "pi-interactive", text)
+            .unwrap()
+    };
+    assert_eq!(
+        start(&mut rt, "Decision: build/strategy = mineral additive")["automatic"]["version"],
+        1
+    );
+    assert_eq!(
+        start(&mut rt, "Decision: build/strategy = quartz only")["automatic"]["reason"],
+        "decision-version-conflict"
+    );
+    assert_eq!(
+        start(&mut rt, "Decision: build/strategy@1 = quartz only")["automatic"]["version"],
+        2
+    );
+    assert_eq!(
+        start(&mut rt, "Decision: build/strategy@1 = quartz only")["automatic"]["version"],
+        2
+    );
+    assert!(start(&mut rt, "mineral additive")["recent"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let observation = pi_observe(&mut rt, &f.root, "test", true);
+    assert_eq!(
+        start(&mut rt, "cargo test")["recent"][0]["quote"],
+        "Tests passed: cargo test"
+    );
+    rt.command_scoped(
+        "pi-test",
+        "pi",
+        &format!(
+            "retract {} 1",
+            observation["automatic"]["key"].as_str().unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(start(&mut rt, "cargo test")["recent"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn pi_compiler_diagnostics_do_not_collapse_a_later_recovery() {
+    let mut f = Fixture::new();
+    f.binding.conversation_memory = true;
+    let mut rt = f.open();
+    rt.begin_turn_with_origin("pi-test", "pi", "pi-rpc", "Check the build")
+        .unwrap();
+    let mut check = |call: &str, failure: bool| {
+        rt.observe_scoped("pi-test", "pi", &json!({
+            "toolName":"bash", "toolCallId":call, "input":{"command":"cargo check"},
+            "isError":failure, "content":[{"type":"text","text":if failure {"error[E0308]: type mismatch"} else {"Finished `dev` profile in 0.1s"}}]
+        }), &f.root).unwrap()
+    };
+    let first = check("initial", false);
+    assert_eq!(check("failed", true)["checkpoint"]["version"], 2);
+    let recovered = check("recovered", false);
+    assert_ne!(first["automatic"]["key"], recovered["automatic"]["key"]);
+    assert_eq!(recovered["checkpoint"]["version"], 3);
+    assert_eq!(check("repeat", false)["automatic"]["consolidated"], true);
+    let resumed = rt
+        .begin_turn_with_origin("pi-test", "pi", "pi-rpc", "continue")
+        .unwrap();
+    assert_eq!(
+        resumed["recent"][0]["quote"],
+        "Verification passed: cargo check"
     );
 }
 
@@ -157,12 +324,11 @@ fn pi_test_history_separates_revisions_and_deduplicates_replayed_confirmations()
     assert_eq!(second["automatic"]["key"], first["automatic"]["key"]);
     run(&mut rt, "three", &rev, false).unwrap();
     run(&mut rt, "two", &rev, true).unwrap(); // timed-out call after a transition
+    let list = rt.command_scoped("pi-test", "pi", "list").unwrap();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.iter().filter(|e| e["kind"] == "memory").count(), 2);
     assert_eq!(
-        rt.command_scoped("pi-test", "pi", "list")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
+        list.iter().find(|e| e["key"] == "auto-progress").unwrap()["version"],
         2
     );
     let pass = run(&mut rt, "four", &rev, true).unwrap();
@@ -275,7 +441,14 @@ fn pi_consolidation_preserves_transitions_proof_and_task_boundaries() {
         false
     );
     let rows = runtime.command_scoped("pi-test", "pi", "list").unwrap();
-    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "memory")
+            .count(),
+        3
+    );
     runtime.command_scoped("pi-test", "pi", "new").unwrap();
     runtime
         .begin_turn_with_origin("pi-test", "pi", "pi-interactive", "Run again")
@@ -285,13 +458,13 @@ fn pi_consolidation_preserves_transitions_proof_and_task_boundaries() {
         separate["automatic"]["request"],
         first["automatic"]["request"]
     );
+    let rows = runtime.command_scoped("pi-test", "pi", "list").unwrap();
     assert_eq!(
-        runtime
-            .command_scoped("pi-test", "pi", "list")
+        rows.as_array()
             .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
+            .iter()
+            .filter(|e| e["kind"] == "memory")
+            .count(),
         1
     );
 }
@@ -570,6 +743,11 @@ fn source_observations_do_not_claim_symlinks_or_outside_files_as_project_evidenc
         .source
         .starts_with("Read parser.rs; result sha256 "));
     assert!(observe("link.rs").is_none());
+    assert!(observe("link.rs/../parser.rs").is_none());
+    assert!(host::observe(
+        &json!({"toolName":"bash","toolCallId":"t","isError":false,"input":{"command":"pytest link.rs"},"content":[{"type":"text","text":"1 passed"}]}),
+        &fixture.root, "session"
+    ).is_none());
     assert!(observe("../parser.rs").is_none());
     assert!(observe(".env").is_none());
     let linked_cwd = fixture.root.join("cwd-link");

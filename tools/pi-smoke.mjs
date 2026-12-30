@@ -184,6 +184,20 @@ try {
   assert.deepEqual(await tool('brain_recall',{query:'declined'}), []);
   await assert.rejects(tool('brain_remember',{quote:'declined record'}), /paused/);
   assert.deepEqual(notices.filter(([,kind]) => kind === 'warning'), []);
+  await emit('session_shutdown');
+  entries.length = 0;
+  await load(loader);
+  // A failed opening on the opt-out input must not lose consent when Pi
+  // subsequently gets a working binding and the prompt has been transformed.
+  const concepts = process.env.PI_BRAIN_CONCEPTS;
+  process.env.PI_BRAIN_CONCEPTS = 'invalid';
+  try { await emit('input', {source:'rpc', text:'не запоминай'}); }
+  finally { process.env.PI_BRAIN_CONCEPTS = concepts; }
+  assert.equal(entries.at(-1).data.paused, true);
+  await emit('before_agent_start', {messageType:'user', prompt:'transformed', systemPromptOptions:{}});
+  await turn('Remember: Citrine status is private');
+  assert.deepEqual(await tool('brain_recall',{query:'Citrine'}), []);
+  assert.equal(notices.filter(([,kind]) => kind === 'warning').length, 1);
   console.log('Pi loader, runtime, scoped consent, automatic memory and consolidation: OK');
 } finally {
   try { if (extension) await emit('session_shutdown'); }

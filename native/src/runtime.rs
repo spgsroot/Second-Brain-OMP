@@ -26,9 +26,91 @@ struct Session {
     detached: bool,
     direct: bool,
     auto_observe: bool,
+    rpc_confirmation: Option<(String, CaptureIntent)>,
     observations: HashMap<String, Observation>,
     reads: HashMap<(String, String), u64>,
     source_reads: HashSet<(String, String)>,
+}
+
+enum CaptureIntent {
+    Quote(String),
+    Decision {
+        key: String,
+        summary: String,
+        expected: u64,
+    },
+    Report(String),
+    Pending {
+        summary: String,
+        next: String,
+        expected: u64,
+    },
+    Resolved {
+        summary: String,
+        expected: u64,
+    },
+}
+
+static DECISION_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z][a-z0-9_-]{0,47}/[a-z][a-z0-9_-]{0,47}$").expect("decision key")
+});
+
+fn capture_intent(prompt: &str) -> Option<CaptureIntent> {
+    let (prefix, body) = prompt.split_once(':')?;
+    let body = body.trim();
+    if !(4..=384).contains(&body.encode_utf16().count()) || !host::safe_note(body) {
+        return None;
+    }
+    let prefix = prefix.trim().to_lowercase();
+    let (action, version) = match prefix.split_once('@') {
+        Some((action, version)) => (action, Some(version.parse::<u64>().ok()?)),
+        None => (prefix.as_str(), None),
+    };
+    match action {
+        "remember" | "запомни" if version.is_none() => {
+            Some(CaptureIntent::Quote(body.into()))
+        }
+        "pending" | "не завершено" => {
+            let (summary, next) = body.split_once("; ")?;
+            let (label, next) = next.split_once(": ")?;
+            if !matches!(label.to_lowercase().as_str(), "next" | "далее")
+                || !host::safe_note(summary)
+                || !host::safe_note(next)
+            {
+                return None;
+            }
+            Some(CaptureIntent::Pending {
+                summary: summary.into(),
+                next: next.into(),
+                expected: version.unwrap_or(0),
+            })
+        }
+        "resolved" | "завершено" => Some(CaptureIntent::Resolved {
+            summary: body.into(),
+            expected: version.filter(|v| *v != 0)?,
+        }),
+        "decision" | "решение" if version.is_none() => {
+            let (key, summary) = body.split_once(" = ")?;
+            let (key, expected) = match key.split_once('@') {
+                Some((key, version)) => (key, version.parse().ok()?),
+                None => (key, 0),
+            };
+            if !DECISION_KEY.is_match(key) || !host::safe_note(summary) {
+                return None;
+            }
+            Some(CaptureIntent::Decision {
+                key: key.into(),
+                summary: summary.into(),
+                expected,
+            })
+        }
+        "report fix" | "отчёт об исправлении" | "report cause" | "отчёт о причине"
+            if version.is_none() && host::safe_note(prompt) =>
+        {
+            Some(CaptureIntent::Report(prompt.into()))
+        }
+        _ => None,
+    }
 }
 
 pub struct Runtime {
@@ -104,8 +186,12 @@ fn entry_value(entry: Entry) -> Value {
             "checkpoint"
         });
     let mut value = json!({"quote":entry.summary,"source":source,"session":entry.session,"request":entry.request,"key":entry.key,"version":entry.version});
-    if source == "tool-observation" && entry.summary.starts_with("Tests ") {
+    if source == "tool-observation" {
         value["historical"] = json!(true);
+    }
+    if source == "tool-observation"
+        && (entry.summary.starts_with("Tests ") || entry.summary.starts_with("Verification "))
+    {
         value["testedRevision"] = json!(entry
             .summary
             .rsplit_once(" [revision:")
@@ -297,18 +383,49 @@ impl Runtime {
         }
         candidates.sort_by_key(|(penalty, _, _)| *penalty);
         if !selected.is_empty() {
-            if let Some(row) = self
-                .journal
-                .read(selected, "checkpoint")?
-                .filter(|r| r.kind == "checkpoint")
-            {
-                let age = self.journal.age(&row)?;
-                candidates.insert(0, (false, row, age));
+            for key in ["auto-progress", "auto-checkpoint", "checkpoint"] {
+                if let Some(mut row) = self.journal.read(selected, key)?.filter(|r| {
+                    r.kind == "checkpoint"
+                        && !r.external_id.starts_with("auto-resolved")
+                        && r.provenance
+                            .as_ref()
+                            .is_none_or(|p| p.basis != "agent-hypothesis")
+                }) {
+                    let age = self.journal.age(&row)?;
+                    if let Some(memory_key) = row.external_id.strip_prefix("auto-observation:") {
+                        let Some(evidence) = self
+                            .journal
+                            .read(selected, memory_key)?
+                            .filter(|e| e.kind == "memory")
+                        else {
+                            continue;
+                        };
+                        row.summary = evidence.summary;
+                        row.provenance = evidence.provenance;
+                    }
+                    candidates.insert(0, (false, row, age));
+                }
             }
         }
         let mut entries = Vec::new();
         let mut trace = Vec::new();
-        for (demoted, row, age) in candidates.into_iter().take(5) {
+        let mut shown = HashSet::new();
+        for (demoted, row, age) in candidates {
+            if entries.len() == 5 {
+                break;
+            }
+            let source = row
+                .provenance
+                .as_ref()
+                .map_or(row.external_id.as_str(), |p| p.basis.as_str());
+            if source == "agent-hypothesis"
+                || (row.kind == "memory" && !shown.insert((source.to_owned(), row.summary.clone())))
+            {
+                continue;
+            }
+            if row.key == "auto-progress" && row.external_id.starts_with("auto-observation:") {
+                shown.insert((source.to_owned(), row.summary.clone()));
+            }
             let channel = if row.kind == "checkpoint" {
                 "checkpoint"
             } else if direct
@@ -345,6 +462,7 @@ impl Runtime {
         let capture = self.binding.conversation_memory;
         let session = self.session(id, agent)?;
         session.observations.clear();
+        session.rpc_confirmation = None;
         session.prompt = prompt.clone();
         // OMP's resolved BeforeAgentStartEvent carries no prompt-origin field; a main-kind
         // IRC/A2A session is indistinguishable from direct user input here. Do not guess.
@@ -354,14 +472,50 @@ impl Runtime {
         }
         let paused = session.paused;
         let automatic = !session.detached && !prompt.is_empty();
-        let capture_eligible = capture && !paused && !host::sensitive(&prompt);
-        session.auto_observe =
-            automatic && capture_eligible && matches!(agent_kind, "pi-interactive" | "pi-rpc");
-        let capture_quote = session.auto_observe && session.direct;
+        let sensitive = host::sensitive(&prompt);
+        let capture_eligible = capture && !paused && !sensitive;
+        let capture_reason = if paused {
+            "opt-out"
+        } else if session.detached {
+            "detached"
+        } else if !capture {
+            "binding-disabled"
+        } else if prompt.is_empty() {
+            "no-user-input"
+        } else if sensitive {
+            "excluded-material"
+        } else if !matches!(agent_kind, "pi-interactive" | "pi-rpc") {
+            "unverified-origin"
+        } else {
+            "eligible"
+        };
+        session.auto_observe = automatic && capture_reason == "eligible";
+        let capture_quote = session.auto_observe;
+        let mut selected = session.request.clone();
+        let mut recovery = "not-requested";
+        let is_pi_host = matches!(agent_kind, "pi-interactive" | "pi-rpc");
+        if automatic
+            && auto_recall
+            && is_pi_host
+            && !paused
+            && selected.is_empty()
+            && matches!(
+                prompt.to_lowercase().as_str(),
+                "continue" | "resume" | "продолжай" | "продолжи"
+            )
+        {
+            match self.journal.pending_checkpoints()?.as_slice() {
+                [] => recovery = "no-pending-checkpoint",
+                [one] => {
+                    selected = one.request.clone();
+                    recovery = "restored";
+                }
+                _ => recovery = "ambiguous-checkpoints",
+            }
+        }
         // Manual recall skips both searches and checkpoint validation, not
         // turn boundaries, consent checks or evidence collection.
         let (recent, trace) = if automatic && auto_recall {
-            let selected = session.request.clone();
             let query: String = prompt.chars().take(512).collect();
             if agent_kind.starts_with("pi-") {
                 self.automatic_history(&query, &selected)?
@@ -377,24 +531,183 @@ impl Runtime {
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut result = json!({"instructions":MEMORY_INSTRUCTIONS,"recent":recent,"capture":capture_eligible,"paused":paused});
+        let read_status = if !auto_recall {
+            "manual"
+        } else if !automatic {
+            "inactive"
+        } else if recent.is_empty() {
+            "no-match"
+        } else {
+            "matched"
+        };
+        let mut result = json!({"instructions":MEMORY_INSTRUCTIONS,"recent":recent,"capture":capture_eligible,"captureReason":capture_reason,"readStatus":read_status,"paused":paused,"recovery":recovery});
+        if recovery == "restored" {
+            self.session(id, agent)?.request.clone_from(&selected);
+            result["restored"] = json!(selected);
+        }
         if !trace.is_empty() {
             result["trace"] = json!(trace);
         }
-        if capture_quote {
-            if let Some((prefix, body)) = prompt.split_once(':') {
-                let quote = body.trim();
-                if matches!(
-                    prefix.trim().to_lowercase().as_str(),
-                    "remember" | "запомни"
-                ) && (4..=384).contains(&quote.encode_utf16().count())
-                    && host::safe_note(quote)
-                {
-                    result["automatic"] = self.remember(id, agent, &json!({"quote":quote}))?;
-                }
+        if let Some(intent) = capture_quote.then(|| capture_intent(&prompt)).flatten() {
+            if agent_kind == "pi-rpc" {
+                // RPC input is not a direct user quote. An adapter may request
+                // separate confirmation from the controlling frontend.
+                let challenge = uuid()?;
+                let preview = match &intent {
+                    CaptureIntent::Quote(quote) => quote,
+                    _ => &prompt,
+                };
+                result["confirmation"] = json!({"challenge":challenge,"quote":preview});
+                self.session(id, agent)?.rpc_confirmation = Some((challenge, intent));
+            } else {
+                result["automatic"] = self.save_intent(id, agent, intent, false)?;
             }
         }
         Ok(result)
+    }
+
+    pub fn confirm_rpc_quote(&mut self, id: &str, agent: &str, challenge: &str) -> Result<Value> {
+        let state = self.session(id, agent)?;
+        if state.paused || state.detached || !state.auto_observe {
+            return Err("RPC confirmation is no longer eligible".into());
+        }
+        if !state
+            .rpc_confirmation
+            .as_ref()
+            .is_some_and(|(token, _)| token == challenge)
+        {
+            return Err("unknown or expired RPC confirmation".into());
+        }
+        let (_, intent) = state.rpc_confirmation.take().expect("matched above");
+        self.save_intent(id, agent, intent, true)
+    }
+
+    fn save_intent(
+        &mut self,
+        id: &str,
+        agent: &str,
+        intent: CaptureIntent,
+        rpc: bool,
+    ) -> Result<Value> {
+        let origin = if rpc { "rpc-ui-confirmed" } else { "user" };
+        match intent {
+            CaptureIntent::Quote(quote) => {
+                self.check_capture(id, agent, &quote)?;
+                self.remember_entry(id, agent, &quote, origin, None)
+            }
+            CaptureIntent::Report(summary) => {
+                self.check_capture(id, agent, &summary)?;
+                self.remember_entry(
+                    id,
+                    agent,
+                    &summary,
+                    if rpc { origin } else { "user-report" },
+                    None,
+                )
+            }
+            CaptureIntent::Pending {
+                summary,
+                next,
+                expected,
+            } => {
+                self.check_capture(id, agent, &summary)?;
+                self.check_capture(id, agent, &next)?;
+                let request = self.selected(id, agent)?;
+                self.put_auto_checkpoint(id, &request, "auto-checkpoint", expected, json!({
+                    "summary":summary,"next":next,"externalId":if rpc {"auto-pending-rpc"} else {"auto-pending"},"outcome":"unknown"
+                }))
+            }
+            CaptureIntent::Resolved { summary, expected } => {
+                self.check_capture(id, agent, &summary)?;
+                let request = self.selected(id, agent)?;
+                let current = self.journal.read(&request, "auto-checkpoint")?;
+                if !current.as_ref().is_some_and(|c| c.summary == summary) {
+                    return Ok(json!({"saved":false,"reason":"checkpoint-mismatch"}));
+                }
+                self.put_auto_checkpoint(id, &request, "auto-checkpoint", expected, json!({
+                    "summary":summary,"next":"","externalId":if rpc {"auto-resolved-rpc"} else {"auto-resolved"},"outcome":"observed"
+                }))
+            }
+            CaptureIntent::Decision {
+                key,
+                summary,
+                expected,
+            } => {
+                self.check_capture(id, agent, &summary)?;
+                const REQUEST: &str = "project-decisions";
+                let current = self.journal.read(REQUEST, &key)?;
+                if let Some(same) = current.as_ref().filter(|e| e.summary == summary) {
+                    return Ok(
+                        json!({"saved":true,"consolidated":true,"decision":true,"request":REQUEST,"key":key,"version":same.version}),
+                    );
+                }
+                if current.as_ref().map_or(0, |e| e.version) != expected {
+                    return Ok(json!({"saved":false,"reason":"decision-version-conflict"}));
+                }
+                let op = uuid()?;
+                let input = json!({"kind":"memory","key":key,"summary":summary,"next":"","refs":[],"externalId":origin,"outcome":"observed","expected":expected,"operation":op});
+                match self.journal.put(REQUEST, id, input, Some(json!(expected))) {
+                    Ok(saved) => Ok(
+                        json!({"saved":true,"decision":true,"request":REQUEST,"key":key,"version":saved.version}),
+                    ),
+                    Err(e)
+                        if journal::error_code(e.as_ref())
+                            == Some(journal::JournalErrorCode::RevisionConflict) =>
+                    {
+                        Ok(json!({"saved":false,"reason":"decision-version-conflict"}))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    fn put_auto_checkpoint(
+        &self,
+        id: &str,
+        request: &str,
+        key: &str,
+        expected: u64,
+        mut input: Value,
+    ) -> Result<Value> {
+        let current = self.journal.read(request, key)?;
+        if let Some(same) = current.as_ref().filter(|e| {
+            input["summary"] == e.summary
+                && input["next"] == e.next
+                && input["externalId"] == e.external_id
+        }) {
+            return Ok(
+                json!({"saved":true,"consolidated":true,"request":request,"key":key,"version":same.version}),
+            );
+        }
+        if current.as_ref().map_or(0, |e| e.version) != expected {
+            return Ok(json!({"saved":false,"reason":"checkpoint-version-conflict"}));
+        }
+        input["kind"] = json!("checkpoint");
+        input["refs"] = json!([]);
+        input["key"] = json!(key);
+        input["expected"] = json!(expected);
+        if input["operation"].is_null() {
+            input["operation"] = json!(uuid()?);
+        }
+        match self.journal.put(request, id, input, Some(json!(expected))) {
+            Ok(saved) => {
+                Ok(json!({"saved":true,"request":request,"key":key,"version":saved.version}))
+            }
+            Err(e)
+                if journal::error_code(e.as_ref())
+                    == Some(journal::JournalErrorCode::RevisionConflict) =>
+            {
+                Ok(json!({"saved":false,"reason":"checkpoint-version-conflict"}))
+            }
+            Err(e)
+                if journal::error_code(e.as_ref())
+                    == Some(journal::JournalErrorCode::OperationConflict) =>
+            {
+                Ok(json!({"saved":false,"reason":"replayed-observation"}))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn restore_paused(&mut self, id: &str, agent: &str, paused: bool) -> Result<Value> {
@@ -441,7 +754,30 @@ impl Runtime {
         }
         if let Some(observation) = observation {
             let mut value = serde_json::to_value(&observation)?;
-            let automatic = session.auto_observe && !session.detached && observation.terminal;
+            let eligible = session.auto_observe && !session.detached;
+            let automatic = eligible && observation.terminal;
+            let source = observation.source.clone();
+            let next = if source.starts_with("Tests failed:")
+                || source.starts_with("Verification failed:")
+            {
+                Some("Inspect the reported failure and rerun the check after any correction.")
+            } else if source.starts_with("Tests passed:")
+                || source.starts_with("Verification passed:")
+            {
+                Some("Check whether other verification or requested work remains.")
+            } else if source.starts_with("Edited source file:")
+                || source.starts_with("Wrote source file:")
+            {
+                Some("Review the change and run the relevant regression checks.")
+            } else if source.starts_with("GitHub Actions run ") {
+                Some(if observation.terminal {
+                    "Review the recorded CI outcome before proceeding."
+                } else {
+                    "Check this CI run again for its terminal outcome."
+                })
+            } else {
+                None
+            };
             session
                 .observations
                 .insert(observation.receipt.clone(), observation);
@@ -451,6 +787,33 @@ impl Runtime {
                     agent,
                     &json!({"note":value["source"],"receipt":value["receipt"]}),
                 )?;
+            }
+            if eligible && value["automatic"]["consolidated"] != true {
+                if let Some(next) = next {
+                    let request = self.selected(id, agent)?;
+                    let expected = self
+                        .journal
+                        .read(&request, "auto-progress")?
+                        .map_or(0, |e| e.version);
+                    let operation = format!("auto-progress-{}", text(&value, "receipt")?);
+                    let input = if automatic {
+                        // A live pointer, not a second copy of retractable evidence.
+                        let key = text(&value["automatic"], "key")?;
+                        json!({"summary":"Last observed project operation","next":"Review the recorded outcome before proceeding.",
+                            "outcome":"observed","externalId":format!("auto-observation:{key}"),"operation":operation})
+                    } else {
+                        let proof = self.provenance(
+                            id,
+                            agent,
+                            &source,
+                            &json!({"receipt":value["receipt"]}),
+                        )?;
+                        json!({"summary":source,"next":next,"outcome":"unknown",
+                            "externalId":"auto-observation","provenance":proof,"operation":operation})
+                    };
+                    value["checkpoint"] =
+                        self.put_auto_checkpoint(id, &request, "auto-progress", expected, input)?;
+                }
             }
             Ok(value)
         } else {
@@ -566,10 +929,7 @@ impl Runtime {
         };
         if let Some(decision) = args.get("decision") {
             let key = decision.as_str().ok_or("expected subject/attribute")?;
-            static DECISION: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"^[a-z][a-z0-9_-]{0,47}/[a-z][a-z0-9_-]{0,47}$").unwrap()
-            });
-            if !DECISION.is_match(key) || origin != "user" || !self.session(id, agent)?.direct {
+            if !DECISION_KEY.is_match(key) || origin != "user" || !self.session(id, agent)?.direct {
                 return Err(
                     "decision requires subject/attribute and an exact direct user quote".into(),
                 );
@@ -589,6 +949,17 @@ impl Runtime {
                 Err(e) => Err(e),
             };
         }
+        self.remember_entry(id, agent, summary, &origin, provenance)
+    }
+
+    fn remember_entry(
+        &mut self,
+        id: &str,
+        agent: &str,
+        summary: &str,
+        origin: &str,
+        provenance: Option<Provenance>,
+    ) -> Result<Value> {
         let hash = host::digest(format!(
             "{origin}\n{summary}{}",
             provenance
@@ -619,7 +990,9 @@ impl Runtime {
             }
             Some(provenance) if provenance.basis == "user-report" => "observed",
             Some(_) => "unknown",
-            None if origin == "user" || origin == "test" => "observed",
+            None if matches!(origin, "user" | "test" | "user-report" | "rpc-ui-confirmed") => {
+                "observed"
+            }
             None => "unknown",
         };
         let mut input = json!({"kind":"memory","key":key,"expected":0,"operation":key,"summary":summary,"next":"","refs":[],"outcome":outcome,"externalId":origin});
@@ -878,6 +1251,43 @@ impl Runtime {
                 }
             }
         }
+        // Pi model proposals are not evidence. This guard is not applied to
+        // the legacy OMP transport, which retains its explicit hypothesis API.
+        if let Some(quote) = optional_text(&args, "quote") {
+            if !session.direct && session.prompt.contains(quote) {
+                return Err("unverified user quote; use the RPC memory confirmation flow".into());
+            }
+        }
+        if let Some(source) = optional_text(&args, "userEvidence") {
+            let summary = optional_text(
+                &args,
+                if name == "brain_checkpoint" {
+                    "summary"
+                } else {
+                    "note"
+                },
+            );
+            if !session.direct || summary != Some(source) {
+                return Err("user evidence must be an exact direct quote".into());
+            }
+        }
+        if let Some(receipt) = optional_text(&args, "receipt") {
+            let summary = optional_text(
+                &args,
+                if name == "brain_checkpoint" {
+                    "summary"
+                } else {
+                    "note"
+                },
+            );
+            if session
+                .observations
+                .get(receipt)
+                .is_some_and(|obs| summary != Some(obs.source.as_str()))
+            {
+                return Err("observation evidence must be used verbatim".into());
+            }
+        }
         if name == "brain_checkpoint" {
             let request = if session.request.is_empty() {
                 id
@@ -1002,6 +1412,7 @@ impl Runtime {
                 session.source_reads.clear();
                 session.reads.clear();
                 session.observations.clear();
+                session.rpc_confirmation = None;
                 Ok(json!({"selected":request}))
             }
             ["leave"] => {
@@ -1012,6 +1423,7 @@ impl Runtime {
                 session.source_reads.clear();
                 session.observations.clear();
                 session.reads.clear();
+                session.rpc_confirmation = None;
                 Ok(json!({"selected":null}))
             }
             ["use", request] => {
@@ -1024,6 +1436,7 @@ impl Runtime {
                 session.detached = false;
                 session.observations.clear();
                 session.reads.clear();
+                session.rpc_confirmation = None;
                 Ok(json!({"selected":request}))
             }
             ["list"] => {
@@ -1344,6 +1757,9 @@ pub fn run() -> Result<()> {
                     args.get("autoRecall").is_none_or(|flag| flag == true),
                 ),
                 "runtime_restore" => runtime.restore_scope(session, agent, &args),
+                "runtime_confirm_rpc_quote" => {
+                    runtime.confirm_rpc_quote(session, agent, text(&args, "challenge")?)
+                }
                 "runtime_interrupt" => {
                     // A steering message can arrive without before_agent_start.
                     // Do not apply evidence or consent from the interrupted turn.
@@ -1351,6 +1767,7 @@ pub fn run() -> Result<()> {
                     state.paused |= host::opt_out(text(&args, "prompt")?);
                     state.auto_observe = false;
                     state.prompt.clear();
+                    state.rpc_confirmation = None;
                     state.observations.clear();
                     Ok(json!({"paused":state.paused}))
                 }
