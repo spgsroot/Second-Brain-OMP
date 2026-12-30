@@ -53,6 +53,8 @@ export default function (pi) {
       const tool = input.includes('Run the regression fixture') ? {name:'bash', arguments:{command:'bun test'}}
         : input.includes('Check the Rust fixture') ? {name:'bash', arguments:{command:'cargo check --offline --manifest-path rust-fixture/Cargo.toml'}}
         : input.includes('Write the synthetic source') ? {name:'write', arguments:{path:'sample.ts', content:'export const synthetic = true;'}}
+        : input.includes('Propose address') ? {name:'brain_remember', arguments:{quote:'Nimbus 198.51.100.211 192.0.2.12'}}
+        : input.includes('Propose contact') ? {name:'brain_remember', arguments:{quote:'Lyra team: lyra@example.invalid'}}
         : undefined;
       const message = {role:'assistant', api:model.api, provider:model.provider, model:model.id, timestamp:Date.now(),
         stopReason:tool?'toolUse':'stop', content:tool?[{type:'toolCall', id:'fixture_tool', ...tool}]:[{type:'text',text:'done'}],
@@ -152,6 +154,30 @@ try {
     const current = await prompt('Orchid');
     assert.match(memory(current.requests[0]), /modern bundles/);
     assert.doesNotMatch(memory(current.requests[0]), /legacy archives/);
+    const addresses = 'Nimbus 198.51.100.211 192.0.2.12';
+    const offered = result => result.events.filter(e => e.type === 'extension_ui_request' && e.method === 'confirm');
+    const contact = 'Lyra team: lyra@example.invalid';
+    const phone = 'Orion support +1 (202) 555-0142';
+    const optedOutContact = await prompt(`Не запоминай. Propose contact: ${contact}`, {confirm:true});
+    assert.equal(offered(optedOutContact).length, 0);
+    const savedContact = await prompt(`Propose contact: ${contact}`, {confirm:true});
+    assert.deepEqual(offered(savedContact).map(e => e.message), [contact]);
+    assert(memory((await prompt('Lyra')).requests[0]).includes(contact));
+    const phoneNote = await prompt(`Запомни: ${phone}`, {confirm:true});
+    assert.deepEqual(offered(phoneNote).map(e => e.message), [phone]);
+    assert(memory((await prompt('Orion')).requests[0]).includes(phone));
+    const fabricated = await prompt('Propose address without an exact quote', {confirm:true});
+    assert.equal(offered(fabricated).length, 0);
+    const declined = await prompt(`Propose address: ${addresses}`);
+    assert.deepEqual(offered(declined).map(e => e.message), [addresses]);
+    assert.doesNotMatch(memory((await prompt('Nimbus')).requests[0]), /198\.51\.100\.211/);
+    const accepted = await prompt(`Propose address: ${addresses}`, {confirm:true});
+    assert.deepEqual(offered(accepted).map(e => e.message), [addresses]);
+    assert(memory((await prompt('Nimbus')).requests[0]).includes(addresses));
+    const hosts = 'primary — 192.0.2.21\nbackup — 203.0.113.123';
+    const list = await prompt(`Запомни: ${hosts}`, {confirm:true});
+    assert.deepEqual(offered(list).map(e => e.message), [hosts]);
+    assert(memory((await prompt('backup')).requests[0]).includes(JSON.stringify(hosts)));
     await prompt('Remember: Cerulean inventory uses blue marks');
     await prompt('Remember: Vermilion inventory uses red marks', {trusted:false, confirm:true});
     const restricted = await prompt('Remember: Amethyst ' + ['token', 'fixture-only-value'].join('='), {confirm:true});

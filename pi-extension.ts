@@ -37,8 +37,9 @@ const definitions: [string, string, TSchema][] = [
 type State = {session: string; selected: string | null; paused: boolean; detached: boolean};
 type Commit = {key: string; request: string; consolidated?: boolean; decision?: boolean; saved: true};
 type Save = Commit | {saved: false; reason: string};
+type Confirmation = {challenge: string; quote: string};
 type Turn = {instructions: string; recent: Recall[]; trace?: Trace[]; paused: boolean; automatic?: Save;
-  confirmation?: {challenge: string; quote: string}; restored?: string; recovery?: string;
+  confirmation?: Confirmation; restored?: string; recovery?: string;
   captureReason?: string; readStatus?: string};
 type Observation = {receipt: string; source: string; automatic?: Save; checkpoint?: Save};
 const stateType = 'second-brain-scope-v1';
@@ -162,6 +163,19 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     }
   }
 
+  async function confirmQuote(ctx: ExtensionContext, {challenge, quote}: Confirmation, signal?: AbortSignal): Promise<Save | undefined> {
+    const issued = generation;
+    const session = ctx.sessionManager.getSessionId();
+    const valid = () => active && generation === issued && ctx.isProjectTrusted() && ctx.mode === 'rpc'
+      && session === ctx.sessionManager.getSessionId() && !signal?.aborted;
+    if (!valid()) return;
+    const accepted = await ctx.ui.confirm('Second Brain: save to project memory?', quote, {timeout: 15_000});
+    if (!valid()) return;
+    if (accepted !== true) return {saved:false, reason:'rpc-not-confirmed'};
+    const result = await call<Save>(ctx, 'runtime_confirm_rpc_quote', {challenge});
+    if (valid()) return result;
+  }
+
   function experiment(ctx:ExtensionContext) {
     if (!factory || !client || state?.paused || !ctx.isProjectTrusted()) return;
     const owner = client;
@@ -176,7 +190,14 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
     pi.registerTool({name, label: name, description, parameters,
       async execute(_id, args, signal, _update, ctx) {
         signal?.throwIfAborted();
-        const result = await call<Record<string, unknown>>(ctx, 'pi_tool', {name, args});
+        let result = await call<Record<string, unknown>>(ctx, 'pi_tool', {name, args});
+        if (name === 'brain_remember' && result.confirmation) {
+          // The challenge is internal to the adapter; never forward it to the model.
+          const confirmed = await confirmQuote(ctx, result.confirmation as Confirmation, signal);
+          if (!confirmed) throw new Error('Memory confirmation expired');
+          diagnostics.write = confirmed.saved ? 'saved' : confirmed.reason;
+          result = confirmed;
+        }
         const query = (args as {query?:string}).query;
         if (factory && query && (name === 'brain_recall' || name === 'brain_context')) {
           const kind = name === 'brain_context' ? 'source' : 'entry';
@@ -274,17 +295,8 @@ export function install(pi: ExtensionAPI, factory?: Factory) {
       warned = false;
       let saved = turn.automatic;
       if (agentKind === 'pi-rpc' && turn.confirmation && !turn.paused) {
-        const {challenge, quote} = turn.confirmation;
-        const issued = generation;
-        const session = ctx.sessionManager.getSessionId();
-        const accepted = await ctx.ui.confirm('Second Brain: save to project memory?', quote, {timeout: 15_000});
-        if (generation !== issued || session !== ctx.sessionManager.getSessionId() || !active || !ctx.isProjectTrusted()) return;
-        if (accepted === true) {
-          saved = await call<Save>(ctx, 'runtime_confirm_rpc_quote', {challenge});
-          if (generation !== issued || session !== ctx.sessionManager.getSessionId()) return;
-        } else {
-          diagnostics.write = 'rpc-not-confirmed';
-        }
+        saved = await confirmQuote(ctx, turn.confirmation);
+        if (!saved) return;
       }
       if (saved?.saved) {
         diagnostics.write = saved.consolidated ? 'consolidated' : 'saved';

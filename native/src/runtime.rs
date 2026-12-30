@@ -27,6 +27,7 @@ struct Session {
     direct: bool,
     auto_observe: bool,
     rpc_confirmation: Option<(String, CaptureIntent)>,
+    rpc_quote_offer: bool,
     observations: HashMap<String, Observation>,
     reads: HashMap<(String, String), u64>,
     source_reads: HashSet<(String, String)>,
@@ -58,18 +59,18 @@ static DECISION_KEY: LazyLock<Regex> = LazyLock::new(|| {
 fn capture_intent(prompt: &str) -> Option<CaptureIntent> {
     let (prefix, body) = prompt.split_once(':')?;
     let body = body.trim();
+    let prefix = prefix.trim().to_lowercase();
+    if matches!(prefix.as_str(), "remember" | "запомни") {
+        return host::safe_quote(body).then(|| CaptureIntent::Quote(body.into()));
+    }
     if !(4..=384).contains(&body.encode_utf16().count()) || !host::safe_note(body) {
         return None;
     }
-    let prefix = prefix.trim().to_lowercase();
     let (action, version) = match prefix.split_once('@') {
         Some((action, version)) => (action, Some(version.parse::<u64>().ok()?)),
         None => (prefix.as_str(), None),
     };
     match action {
-        "remember" | "запомни" if version.is_none() => {
-            Some(CaptureIntent::Quote(body.into()))
-        }
         "pending" | "не завершено" => {
             let (summary, next) = body.split_once("; ")?;
             let (label, next) = next.split_once(": ")?;
@@ -463,6 +464,7 @@ impl Runtime {
         let session = self.session(id, agent)?;
         session.observations.clear();
         session.rpc_confirmation = None;
+        session.rpc_quote_offer = false;
         session.prompt = prompt.clone();
         // OMP's resolved BeforeAgentStartEvent carries no prompt-origin field; a main-kind
         // IRC/A2A session is indistinguishable from direct user input here. Do not guess.
@@ -562,8 +564,36 @@ impl Runtime {
             } else {
                 result["automatic"] = self.save_intent(id, agent, intent, false)?;
             }
+        } else if capture_quote && agent_kind == "pi-rpc" {
+            // At most one dialog per turn. A rejected explicit request must not
+            // be re-proposed by a model tool call.
+            self.session(id, agent)?.rpc_quote_offer = true;
         }
         Ok(result)
+    }
+
+    fn propose_rpc_quote(&mut self, id: &str, agent: &str, args: &Value) -> Result<Option<Value>> {
+        let Some(quote) = optional_text(args, "quote") else {
+            return Ok(None);
+        };
+        let state = self.session(id, agent)?;
+        if !state.rpc_quote_offer
+            || !state.auto_observe
+            || state.paused
+            || state.detached
+            || !args.as_object().is_some_and(|obj| obj.len() == 1)
+            || !host::safe_quote(quote)
+            || !state.prompt.contains(quote)
+            || source_context_sensitive(&state.prompt, quote)
+        {
+            return Ok(None);
+        }
+        let challenge = uuid()?;
+        state.rpc_quote_offer = false;
+        state.rpc_confirmation = Some((challenge.clone(), CaptureIntent::Quote(quote.into())));
+        Ok(Some(
+            json!({"confirmation":{"challenge":challenge,"quote":quote}}),
+        ))
     }
 
     pub fn confirm_rpc_quote(&mut self, id: &str, agent: &str, challenge: &str) -> Result<Value> {
@@ -592,7 +622,7 @@ impl Runtime {
         let origin = if rpc { "rpc-ui-confirmed" } else { "user" };
         match intent {
             CaptureIntent::Quote(quote) => {
-                self.check_capture(id, agent, &quote)?;
+                self.check_quote(id, agent, &quote)?;
                 self.remember_entry(id, agent, &quote, origin, None)
             }
             CaptureIntent::Report(summary) => {
@@ -888,6 +918,13 @@ impl Runtime {
         Ok(())
     }
 
+    fn check_quote(&mut self, id: &str, agent: &str, value: &str) -> Result<()> {
+        if value.contains('\n') && host::safe_quote(value) && !self.session(id, agent)?.paused {
+            return Ok(());
+        }
+        self.check_capture(id, agent, value)
+    }
+
     fn remember(&mut self, id: &str, agent: &str, args: &Value) -> Result<Value> {
         let quote = optional_text(args, "quote");
         let note = optional_text(args, "note");
@@ -895,10 +932,11 @@ impl Runtime {
             return Err("choose a quote or a sourced note".into());
         }
         let summary = note.or(quote).unwrap();
-        self.check_capture(id, agent, summary)?;
         let provenance = if note.is_some() {
+            self.check_capture(id, agent, summary)?;
             Some(self.provenance(id, agent, summary, args)?)
         } else {
+            self.check_quote(id, agent, summary)?;
             if args.get("receipt").is_some() || args.get("userEvidence").is_some() {
                 return Err("quote does not accept evidence fields; use note".into());
             }
@@ -1780,6 +1818,11 @@ pub fn run() -> Result<()> {
                 "pi_tool" => {
                     let name = text(&args, "name")?;
                     let params = args.get("args").ok_or("missing args")?;
+                    if name == "brain_remember" {
+                        if let Some(offer) = runtime.propose_rpc_quote(session, agent, params)? {
+                            return Ok(offer);
+                        }
+                    }
                     if matches!(name, "brain_checkpoint" | "brain_remember") {
                         let params = runtime.pi_arguments(session, agent, name, params)?;
                         runtime.tool_scoped(session, agent, name, &params)

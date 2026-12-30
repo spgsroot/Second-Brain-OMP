@@ -213,85 +213,34 @@ static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
 static TOKEN_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^\p{L}\p{N}_])(?:[\p{L}\p{N}]+[_-])*tokens?\s*[:=]\s*\S+|токен\p{L}*\s*[:=]\s*\S+").expect("token assignment")
 });
-static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}").expect("email pattern")
-});
-static ISO_DATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b",
-    )
-    .expect("iso date")
-});
-static GITHUB_RUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bGitHub Actions run \d{1,20}\b").expect("github run id"));
 static OPT_OUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)не\s+(?:запомина(?:й(?:те)?|ть)|(?:сохраня(?:й(?:те)?|ть)|записыва(?:й(?:те)?|ть))\s+(?:(?:это|его|эту информацию)\s+)?в\s+(?:проектную\s+)?память)|\b(?:do\s+not|don['’]t)\s+(?:remember|memorize|(?:save|store|write|keep)\s+(?:(?:this|that|it)\s+)?(?:to|in|into)\s+(?:(?:project|your|the)\s+)?memory)\b").expect("opt-out pattern")
 });
 
-fn phone_like(text: &str) -> bool {
-    let dates = ISO_DATE.replace_all(text, " ");
-    let prose = GITHUB_RUN.replace_all(&dates, " ");
-    let chars: Vec<char> = prose.chars().collect();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut index = 0;
-    while index < chars.len() {
-        let first = chars[index];
-        if !first.is_ascii_digit() && first != '+' {
-            index += 1;
-            continue;
-        }
-        if first == '+' && !chars.get(index + 1).is_some_and(|ch| ch.is_ascii_digit()) {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        if first == '+' {
-            index += 1;
-        }
-        let mut digits = 0;
-        while let Some(&ch) = chars.get(index) {
-            if !(ch.is_ascii_digit()
-                || ch == ' '
-                || ch == '('
-                || ch == ')'
-                || ch == '.'
-                || ch == '-')
-            {
-                break;
-            }
-            if ch.is_ascii_digit() {
-                digits += 1;
-            }
-            index += 1;
-        }
-        let before = start == 0 || !word(chars[start - 1]);
-        let after = index == chars.len() || !word(chars[index]);
-        if digits >= 10 && before && after {
-            return true;
-        }
-        if index == start {
-            index += 1;
-        }
-    }
-    false
-}
-
+/// Check credentials, not contact information or numeric identifiers.
 pub fn sensitive(text: &str) -> bool {
     let counted = COUNTING_TOKENS.replace_all(text, " ");
     let prose = TOKEN_STATUS.replace_all(&counted, " ");
-    CREDENTIAL.is_match(&prose)
-        || TOKEN_ASSIGNMENT.is_match(&prose)
-        || (text.contains('@') && EMAIL.is_match(text))
-        || phone_like(text)
+    CREDENTIAL.is_match(&prose) || TOKEN_ASSIGNMENT.is_match(&prose)
 }
 
 pub fn opt_out(text: &str) -> bool {
     OPT_OUT.is_match(text)
 }
 
+fn valid_line(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(|c| c.is_control() || c == '<' || c == '>')
+}
+
 pub fn safe_note(text: &str) -> bool {
-    !text.trim().is_empty()
-        && !text.chars().any(|c| c.is_control() || c == '<' || c == '>')
+    valid_line(text) && !sensitive(text) && !opt_out(text)
+}
+
+pub(crate) fn safe_quote(text: &str) -> bool {
+    (4..=384).contains(&text.encode_utf16().count())
+        && text.lines().count() <= 8
+        && text.lines().all(valid_line)
+        // Check the whole excerpt so splitting a credential across lines cannot hide it.
         && !sensitive(text)
         && !opt_out(text)
 }
@@ -338,8 +287,6 @@ static TOOL_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:\r?\n+\[(?:took \d+(?:\.\d+)?(?:ms|s)|next call: set -e off)\])+$")
         .expect("tool timing suffix")
 });
-static DATABASE_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""databaseId"\s*:\s*\d+"#).expect("database id"));
 
 fn observable_path(input: &Value, cwd: &Path) -> Option<String> {
     let captures = SOURCE_PATH.captures(input.get("path")?.as_str()?)?;
@@ -480,8 +427,7 @@ pub fn observe(event: &Value, cwd: &Path, session: &str) -> Option<Observation> 
             }
             let captures = CI_COMMAND.captures(command)?;
             let expected_id = captures.get(1)?.as_str();
-            let scrubbed = DATABASE_ID.replace_all(&body, "\"databaseId\":0");
-            if sensitive(&scrubbed) {
+            if sensitive(&body) {
                 return None;
             }
             let json_body = TOOL_SUFFIX.replace(body.trim_end(), "");
@@ -549,6 +495,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contact_information_is_not_a_credential() {
+        for text in [
+            "ssh deploy@host.example.invalid",
+            "203.0.113.11 192.0.2.12",
+            "+1 (202) 555-0142",
+            "project 1234567890123456",
+            "support@example.invalid",
+        ] {
+            assert!(safe_note(text), "{text}");
+            assert!(safe_quote(text), "{text}");
+        }
+        assert!(safe_quote("support@example.invalid\n+1 (202) 555-0142"));
+        assert!(!safe_quote(
+            "support@example.invalid\npassword:\nfixture-123456"
+        ));
+        assert!(!safe_quote("не запоминай support@example.invalid"));
+        assert!(!safe_quote(&"line\n".repeat(9)));
+        assert!(!safe_quote(&"x".repeat(385)));
+    }
+
+    #[test]
     fn capture_hygiene_does_not_confuse_token_discussion_with_credentials() {
         for text in [
             "Сократи расход токенов",
@@ -574,7 +541,6 @@ mod tests {
             "пароль: пример-для-теста",
             "секрет=пример-для-теста",
             "The password is hunter2",
-            "phone +1 (555) 123-4567",
             "Authorization: Bearer abcdefghijkl",
             "https://user:fixture@example.invalid/path",
         ] {
